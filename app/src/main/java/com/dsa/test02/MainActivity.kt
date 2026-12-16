@@ -10,7 +10,9 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -63,7 +65,7 @@ class MainActivity : Activity() {
         }
         root.addView(endpointView)
         root.addView(Button(this).apply {
-            text = "화면 캡처해서 번역"
+            text = "플로팅 버튼 띄우기"
             setOnClickListener { requestCapture() }
         })
         resultView = TextView(this).apply {
@@ -76,6 +78,11 @@ class MainActivity : Activity() {
     }
 
     private fun requestCapture() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            resultView.text = "다른 앱 위에 표시를 허용한 뒤 다시 눌러 주세요."
+            return
+        }
         val prefs = getSharedPreferences("tr_prefs", MODE_PRIVATE)
         prefs.edit()
             .putBoolean("partial", partialView.isChecked)
@@ -108,9 +115,10 @@ class MainActivity : Activity() {
                 }
             }, handler)
         }
-        resultView.text = "3초 뒤 캡처합니다. 번역할 화면으로 이동하세요."
+        ProjectionHolder.projection = projection
+        ProjectionHolder.endpoint = endpointView.text.toString().trim()
+        resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분 번역을 고르세요."
         moveTaskToBack(true)
-        handler.postDelayed({ capture() }, 3000)
     }
 
     private fun capture() {
