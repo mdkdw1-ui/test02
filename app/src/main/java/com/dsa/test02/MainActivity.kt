@@ -11,6 +11,7 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -91,9 +92,22 @@ class MainActivity : Activity() {
             resultView.text = "화면 공유가 허용되지 않았습니다."
             return
         }
+        val serviceIntent = Intent(this, CaptureService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
             as MediaProjectionManager
-        projection = manager.getMediaProjection(resultCode, data)
+        projection = manager.getMediaProjection(resultCode, data).also { proj ->
+            proj.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    virtualDisplay?.release()
+                    virtualDisplay = null
+                }
+            }, handler)
+        }
         resultView.text = "3초 뒤 캡처합니다. 번역할 화면으로 이동하세요."
         moveTaskToBack(true)
         handler.postDelayed({ capture() }, 3000)
@@ -149,6 +163,7 @@ class MainActivity : Activity() {
         imageReader = null
         projection?.stop()
         projection = null
+        stopService(Intent(this, CaptureService::class.java))
     }
 
     private fun recognize(bitmap: Bitmap) {
