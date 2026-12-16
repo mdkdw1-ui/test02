@@ -39,6 +39,13 @@ class CaptureService : Service() {
     private var menuView: LinearLayout? = null
     private var regionView: RegionView? = null
     private var resultView: ScrollView? = null
+    // Android 14+에서는 MediaProjection 하나로 VirtualDisplay를 한 번만
+    // 만들 수 있어, 캡처마다 새로 만들면 두 번째 번역에서 죽습니다.
+    // 디스플레이와 리더를 서비스가 사는 동안 유지하고 재사용합니다.
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var captureWidth = 0
+    private var captureHeight = 0
     private val handler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -216,57 +223,87 @@ class CaptureService : Service() {
         windowManager.addView(view, params)
     }
 
-    private fun capture(region: Rect?) {
-        val projection = ProjectionHolder.projection
-        if (projection == null) {
+    private fun ensureDisplay(): ImageReader? {
+        imageReader?.let { return it }
+        val projection = ProjectionHolder.projection ?: return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        captureWidth = metrics.widthPixels
+        captureHeight = metrics.heightPixels
+        val reader = ImageReader.newInstance(
+            captureWidth, captureHeight, PixelFormat.RGBA_8888, 2
+        )
+        return try {
+            virtualDisplay = projection.createVirtualDisplay(
+                "screen-translate", captureWidth, captureHeight,
+                metrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface, null, handler
+            )
+            imageReader = reader
+            reader
+        } catch (e: Exception) {
+            reader.close()
+            ProjectionHolder.projection = null
+            null
+        }
+    }
+
+    private fun capture(region: Rect?, retry: Boolean = false) {
+        if (ProjectionHolder.projection == null) {
             showResult("앱에서 화면 공유를 먼저 허용해 주세요.")
             return
         }
         floatButton?.visibility = View.INVISIBLE
+        // 이전 번역 결과 패널이 캡처에 섞이지 않게 함께 숨깁니다.
+        resultView?.let { windowManager.removeView(it) }
+        resultView = null
         handler.postDelayed({
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(metrics)
-            val width = metrics.widthPixels
-            val height = metrics.heightPixels
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            var display: VirtualDisplay? = null
-            display = projection.createVirtualDisplay(
-                "screen-translate", width, height, metrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface, null, handler
-            )
-            handler.postDelayed({
-                val image = reader.acquireLatestImage()
+            val reader = ensureDisplay()
+            if (reader == null) {
                 floatButton?.visibility = View.VISIBLE
-                if (image == null) {
-                    showResult("캡처에 실패했습니다.")
+                showResult("화면 공유가 끝났습니다. 앱에서 다시 허용해 주세요.")
+                return@postDelayed
+            }
+            val width = captureWidth
+            val height = captureHeight
+            val image = reader.acquireLatestImage()
+            if (image == null) {
+                if (!retry) {
+                    capture(region, retry = true)
                 } else {
-                    val plane = image.planes[0]
-                    val rowPadding = plane.rowStride - plane.pixelStride * width
-                    val bitmap = Bitmap.createBitmap(
-                        width + rowPadding / plane.pixelStride, height,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    bitmap.copyPixelsFromBuffer(plane.buffer)
-                    image.close()
-                    val full = Bitmap.createBitmap(bitmap, 0, 0, width, height)
-                    val target = if (region == null) full else Bitmap.createBitmap(
-                        full,
-                        region.left.coerceIn(0, width - 1),
-                        region.top.coerceIn(0, height - 1),
-                        region.width().coerceAtMost(width - region.left),
-                        region.height().coerceAtMost(height - region.top)
-                    )
-                    showResult("인식·번역 중...")
-                    Translator.recognizeAndTranslate(
-                        target, ProjectionHolder.endpoint
-                    ) { text -> handler.post { showResult(text) } }
+                    floatButton?.visibility = View.VISIBLE
+                    showResult("캡처에 실패했습니다.")
                 }
-                display?.release()
-                reader.close()
-            }, 700)
-        }, 250)
+                return@postDelayed
+            }
+            floatButton?.visibility = View.VISIBLE
+            val plane = image.planes[0]
+            val rowPadding = plane.rowStride - plane.pixelStride * width
+            val bitmap = Bitmap.createBitmap(
+                width + rowPadding / plane.pixelStride, height,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(plane.buffer)
+            image.close()
+            val full = Bitmap.createBitmap(bitmap, 0, 0, width, height)
+            val target = if (region == null) full else {
+                val left = region.left.coerceIn(0, width - 1)
+                val top = region.top.coerceIn(0, height - 1)
+                Bitmap.createBitmap(
+                    full, left, top,
+                    region.width().coerceIn(1, width - left),
+                    region.height().coerceIn(1, height - top)
+                )
+            }
+            showResult("인식·번역 중...")
+            Translator.recognizeAndTranslate(
+                target, ProjectionHolder.endpoint
+            ) { text -> handler.post { showResult(text) } }
+            // virtualDisplay와 imageReader는 다음 캡처에서 재사용하므로
+            // 여기서 해제하지 않습니다.
+        }, 450)
     }
 
     private fun showResult(text: String) {
@@ -300,6 +337,10 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
         listOf(floatButton, menuView, regionView, resultView).forEach { view ->
             view?.let { runCatching { windowManager.removeView(it) } }
         }
