@@ -75,6 +75,37 @@ class MainActivity : Activity() {
         }
         root.addView(ScrollView(this).apply { addView(resultView) })
         setContentView(root)
+        // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
+        handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
+    }
+
+    private var permissionFlowStarted = false
+
+    private fun checkPermissionsOnLaunch() {
+        if (permissionFlowStarted) return
+        permissionFlowStarted = true
+        if (!Settings.canDrawOverlays(this)) {
+            resultView.text = "다른 앱 위에 표시 권한을 허용해 주세요."
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } else if (ProjectionHolder.projection == null) {
+            resultView.text = "화면 공유를 허용하면 플로팅 버튼이 뜹니다."
+            requestCapture()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 권한 화면에서 돌아오면 다음 권한(화면 공유)으로 이어갑니다.
+        if (permissionFlowStarted && Settings.canDrawOverlays(this) &&
+            ProjectionHolder.projection == null && ::resultView.isInitialized
+        ) {
+            handler.postDelayed({ requestCapture() }, 400)
+        }
     }
 
     private fun requestCapture() {
