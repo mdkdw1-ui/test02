@@ -41,7 +41,7 @@ object AppBrand {
  * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트로 규칙을 검증합니다.
  */
 object FloatingUiSpec {
-    const val BUBBLE_SIZE_DP = 58
+    const val BUBBLE_SIZE_DP = 62
     const val BUBBLE_MARGIN_DP = 10
     const val BUBBLE_EDGE_SNAP_DP = 16
     const val BUBBLE_DRAG_SLOP_DP = 8
