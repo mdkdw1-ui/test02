@@ -3,16 +3,14 @@ package com.dsa.test02
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.media.projection.MediaProjection
+import android.os.SystemClock
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import kotlin.concurrent.thread
 
 object ProjectionHolder {
     var projection: MediaProjection? = null
@@ -25,111 +23,247 @@ data class TranslatedBlock(
     val translated: String
 )
 
+/** OCR이 찾은 한 줄. rect는 넘긴 비트맵 기준 좌표입니다. */
+data class RawLine(val text: String, val rect: Rect)
+
+/**
+ * 기기 안 OCR(ML Kit)과 번역 요청을 묶은 계층.
+ *
+ * 예전 코드는 캡처할 때마다 `TextRecognition.getClient(...)`를 세 개씩 새로 만들고
+ * 세 인식기를 동시에 돌렸습니다. 클라이언트를 만들 때마다 모델 로딩 비용이 붙고,
+ * 인식도 3배로 돌아 첫 결과가 늦게 나왔습니다. 여기서는
+ *
+ * - 인식기 3개(중국어·한국어·라틴)를 프로세스에 하나씩만 만들어 재사용하고,
+ * - 중국어 → 한국어 → 라틴 순서로 **하나씩** 시도해 결과가 나오면 바로 멈추고,
+ * - 아주 큰 화면만 [OcrInputPolicy]로 줄여 인식한 뒤 좌표를 원본으로 되돌리고,
+ * - 번역은 [TranslationClient]가 캐시·병렬로 처리해 들어오는 대로 알려 줍니다.
+ */
 object Translator {
-    private val cache = mutableMapOf<String, String>()
-
-    // 원문 위치에 번역 상자를 얹기 위해 블록 단위로 인식·번역합니다.
-    fun recognizeBlocks(
-        bitmap: Bitmap,
-        endpoint: String,
-        done: (List<TranslatedBlock>) -> Unit
-    ) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val recognizer = TextRecognition.getClient(
-            ChineseTextRecognizerOptions.Builder().build()
-        )
-        recognizer.process(image)
-            .addOnSuccessListener { text ->
-                val blocks = text.textBlocks.mapNotNull { block ->
-                    val rect = block.boundingBox ?: return@mapNotNull null
-                    val body = block.text.trim()
-                    if (body.isBlank()) null else rect to body
-                }
-                if (blocks.isEmpty()) {
-                    done(emptyList())
-                    return@addOnSuccessListener
-                }
-                thread {
-                    val out = blocks.map { (rect, body) ->
-                        TranslatedBlock(rect, body, translateText(body, endpoint))
-                    }
-                    done(out)
-                }
-            }
-            .addOnFailureListener { done(emptyList()) }
-    }
-
-    private fun translateText(source: String, endpoint: String): String {
-        cache[source]?.let { return it }
-        val translated = try {
-            val url = if (endpoint.isNotBlank()) {
-                endpoint + "?q=" + URLEncoder.encode(source, "UTF-8") +
-                    "&langpair=zh|ko"
-            } else {
-                "https://api.mymemory.translated.net/get?q=" +
-                    URLEncoder.encode(source.take(450), "UTF-8") +
-                    "&langpair=zh|ko"
-            }
-            val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 10000
-            conn.readTimeout = 15000
-            val body = conn.inputStream.bufferedReader().readText()
-            JSONObject(body).optJSONObject("responseData")
-                ?.optString("translatedText")?.ifBlank { null } ?: body
-        } catch (e: Exception) {
-            source
-        }
-        cache[source] = translated
-        return translated
-    }
-
-    fun recognizeAndTranslate(bitmap: Bitmap, endpoint: String, done: (String) -> Unit) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val recognizers = listOf(
+    private val recognizers: List<TextRecognizer> by lazy {
+        listOf(
             TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()),
             TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()),
             TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         )
-        val results = mutableListOf<String>()
-        var remaining = recognizers.size
-        for (recognizer in recognizers) {
-            recognizer.process(image)
-                .addOnSuccessListener { text ->
-                    if (text.text.isNotBlank()) results.add(text.text)
+    }
+
+    /** 서비스가 뜰 때 미리 모델을 올려 첫 캡처의 지연을 줄입니다. */
+    fun preload() {
+        Thread({
+            recognizers.size
+            Unit
+        }, "ocr-preload").start()
+    }
+
+    // ---------------------------------------------------------------- OCR
+
+    fun recognizeLines(bitmap: Bitmap, onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit) {
+        val started = SystemClock.elapsedRealtime()
+        val plan = OcrInputPolicy.target(bitmap.width, bitmap.height)
+        val input = if (plan.isScaled) {
+            Bitmap.createScaledBitmap(bitmap, plan.width, plan.height, true)
+        } else {
+            bitmap
+        }
+        tryRecognize(0, InputImage.fromBitmap(input, 0)) { text ->
+            if (input !== bitmap) input.recycle()
+            val lines = toLines(text)
+            val mapped = if (plan.isScaled) {
+                lines.map { line ->
+                    RawLine(
+                        line.text,
+                        Rect(
+                            (line.rect.left * plan.scaleX).toInt(),
+                            (line.rect.top * plan.scaleY).toInt(),
+                            (line.rect.right * plan.scaleX).toInt(),
+                            (line.rect.bottom * plan.scaleY).toInt()
+                        )
+                    )
                 }
-                .addOnCompleteListener {
-                    remaining--
-                    if (remaining == 0) {
-                        val merged = results.distinct().maxByOrNull { it.length } ?: ""
-                        if (merged.isBlank()) {
-                            done("글자를 찾지 못했습니다.")
-                        } else {
-                            translate(merged, endpoint, done)
-                        }
-                    }
-                }
+            } else {
+                lines
+            }
+            onDone(mapped, SystemClock.elapsedRealtime() - started)
         }
     }
 
-    private fun translate(source: String, endpoint: String, done: (String) -> Unit) {
-        thread {
-            val translated = try {
-                val url = if (endpoint.isNotBlank()) {
-                    endpoint + "?q=" + URLEncoder.encode(source, "UTF-8") + "&langpair=zh|ko"
-                } else {
-                    "https://api.mymemory.translated.net/get?q=" +
-                        URLEncoder.encode(source.take(450), "UTF-8") + "&langpair=zh|ko"
-                }
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 10000
-                conn.readTimeout = 15000
-                val body = conn.inputStream.bufferedReader().readText()
-                JSONObject(body).optJSONObject("responseData")
-                    ?.optString("translatedText")?.ifBlank { null } ?: body
-            } catch (e: Exception) {
-                "번역 서버 연결 실패: ${e.message}"
-            }
-            done("인식:\n$source\n\n번역:\n$translated")
+    fun recognizeText(bitmap: Bitmap, onDone: (text: String, elapsedMs: Long) -> Unit) {
+        val started = SystemClock.elapsedRealtime()
+        val plan = OcrInputPolicy.target(bitmap.width, bitmap.height)
+        val input = if (plan.isScaled) {
+            Bitmap.createScaledBitmap(bitmap, plan.width, plan.height, true)
+        } else {
+            bitmap
         }
+        tryRecognizeText(0, InputImage.fromBitmap(input, 0)) { text ->
+            if (input !== bitmap) input.recycle()
+            onDone(text, SystemClock.elapsedRealtime() - started)
+        }
+    }
+
+    private fun tryRecognize(index: Int, image: InputImage, done: (Text?) -> Unit) {
+        val list = recognizers
+        if (index >= list.size) {
+            done(null)
+            return
+        }
+        var settled = false
+        list[index].process(image)
+            .addOnSuccessListener { text ->
+                if (settled) return@addOnSuccessListener
+                settled = true
+                if (toLines(text).isNotEmpty()) done(text) else tryRecognize(index + 1, image, done)
+            }
+            .addOnFailureListener {
+                if (settled) return@addOnFailureListener
+                settled = true
+                tryRecognize(index + 1, image, done)
+            }
+    }
+
+    private fun tryRecognizeText(index: Int, image: InputImage, done: (String) -> Unit) {
+        val list = recognizers
+        if (index >= list.size) {
+            done("")
+            return
+        }
+        var settled = false
+        list[index].process(image)
+            .addOnSuccessListener { text ->
+                if (settled) return@addOnSuccessListener
+                settled = true
+                val body = text.text.trim()
+                if (body.length >= 2) done(body) else tryRecognizeText(index + 1, image, done)
+            }
+            .addOnFailureListener {
+                if (settled) return@addOnFailureListener
+                settled = true
+                tryRecognizeText(index + 1, image, done)
+            }
+    }
+
+    private fun toLines(text: Text?): List<RawLine> {
+        if (text == null) return emptyList()
+        val out = ArrayList<RawLine>()
+        for (block in text.textBlocks) {
+            val lines = block.lines
+            if (lines.isEmpty()) {
+                val box = block.boundingBox
+                val body = block.text.trim()
+                if (box != null && body.isNotEmpty() && box.height() >= 6 && box.width() >= 6) {
+                    out.add(RawLine(body, Rect(box)))
+                }
+                continue
+            }
+            for (line in lines) {
+                val box = line.boundingBox ?: continue
+                val body = line.text.trim()
+                if (body.isEmpty()) continue
+                if (box.width() < 6 || box.height() < 6) continue
+                out.add(RawLine(body, Rect(box)))
+            }
+        }
+        return out.distinctBy { it.text + "@" + it.rect.left + "," + it.rect.top }
+    }
+
+    // ---------------------------------------------------------- Translation
+
+    /**
+     * 블록들을 병렬로 번역하고 결과가 나오는 대로 [onUpdate]로 알려 줍니다.
+     * 캐시에 있는 블록은 첫 콜백에 바로 들어갑니다.
+     */
+    fun translateBlocks(
+        lines: List<RawLine>,
+        endpoint: String,
+        onUpdate: (blocks: List<TranslatedBlock>, failures: Int) -> Unit,
+        onDone: (blocks: List<TranslatedBlock>, failures: Int, elapsedMs: Long) -> Unit
+    ) {
+        val started = SystemClock.elapsedRealtime()
+        if (lines.isEmpty()) {
+            onDone(emptyList(), 0, 0L)
+            return
+        }
+        val results = arrayOfNulls<String>(lines.size)
+        val lock = Any()
+        var failures = 0
+        var remaining = 0
+
+        val pendingTexts = ArrayList<String>(lines.size)
+        val pendingIndexes = ArrayList<Int>(lines.size)
+        for (index in lines.indices) {
+            val hit = TranslationClient.cached(lines[index].text, endpoint)
+            if (hit != null) {
+                results[index] = hit
+            } else {
+                pendingTexts.add(lines[index].text)
+                pendingIndexes.add(index)
+            }
+        }
+
+        fun snapshot(): List<TranslatedBlock> {
+            val out = ArrayList<TranslatedBlock>(lines.size)
+            for (index in lines.indices) {
+                val translated = results[index] ?: continue
+                out.add(TranslatedBlock(lines[index].rect, lines[index].text, translated))
+            }
+            return out
+        }
+
+        if (pendingTexts.isEmpty()) {
+            onDone(snapshot(), 0, SystemClock.elapsedRealtime() - started)
+            return
+        }
+
+        if (results.any { it != null }) onUpdate(snapshot(), 0)
+        remaining = pendingTexts.size
+
+        TranslationClient.dispatch(pendingTexts, endpoint) { indexInPending, translated ->
+            val blockIndex = pendingIndexes[indexInPending]
+            val snapshotNow: List<TranslatedBlock>
+            val failuresNow: Int
+            val finished: Boolean
+            synchronized(lock) {
+                if (translated == null) failures++ else results[blockIndex] = translated
+                remaining--
+                snapshotNow = snapshot()
+                failuresNow = failures
+                finished = remaining <= 0
+            }
+            if (finished) {
+                onDone(snapshotNow, failuresNow, SystemClock.elapsedRealtime() - started)
+            } else {
+                onUpdate(snapshotNow, failuresNow)
+            }
+        }
+    }
+
+    /** 전체 화면 글자를 한 번에 번역합니다(조각내어 순서대로). */
+    fun translateText(text: String, endpoint: String, onDone: (translated: String, elapsedMs: Long) -> Unit) {
+        val started = SystemClock.elapsedRealtime()
+        Thread({
+            val chunks = TextChunker.chunk(text)
+            val builder = StringBuilder()
+            var failed = 0
+            for (chunk in chunks) {
+                val trimmed = chunk.trim()
+                if (trimmed.isEmpty()) {
+                    builder.append(chunk)
+                    continue
+                }
+                val translated = TranslationClient.translate(trimmed, endpoint)
+                if (translated == null) {
+                    failed++
+                    builder.append(chunk)
+                } else {
+                    builder.append(translated)
+                }
+            }
+            val body = if (failed == chunks.size && chunks.isNotEmpty()) {
+                "번역 서버 연결 실패\n\n$text"
+            } else {
+                builder.toString()
+            }
+            onDone(body, SystemClock.elapsedRealtime() - started)
+        }, "translate-full").start()
     }
 }
