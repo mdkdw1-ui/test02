@@ -14,8 +14,8 @@ defaultConfig {
 applicationId = "com.dsa.test02"
 minSdk = 26
 targetSdk = 34
-versionCode = 112
-versionName = "1.12"
+versionCode = 124
+versionName = "1.24"
 }
 signingConfigs {
 if (hasKeystore) {
@@ -41,6 +41,17 @@ targetCompatibility = JavaVersion.VERSION_17
 }
 kotlinOptions { jvmTarget = "17" }
 }
+// unit 테스트(순수 코틀린 로직)를 APK 빌드에 묶어 CI에서도 항상 돌게 합니다.
+tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+    testLogging {
+        events("passed", "failed", "skipped")
+    }
+}
+
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+    dependsOn(tasks.matching { it.name == "testDebugUnitTest" })
+}
+
 dependencies {
 implementation("androidx.core:core-ktx:1.12.0")
 implementation("androidx.activity:activity-ktx:1.8.2")
@@ -49,5 +60,7 @@ implementation("com.google.android.material:material:1.12.0")
 implementation("com.google.mlkit:text-recognition:16.0.1")
 implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 implementation("com.google.mlkit:text-recognition-korean:16.0.1")
-    implementation("com.google.mlkit:translate:17.0.3")
+implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+implementation("com.google.mlkit:translate:17.0.3")
+    testImplementation("junit:junit:4.13.2")
 }
