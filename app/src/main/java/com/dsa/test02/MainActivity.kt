@@ -3,45 +3,35 @@ package com.dsa.test02
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
-import android.os.Bundle
-import android.provider.Settings
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.DisplayMetrics
+import android.provider.Settings
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
-import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import kotlin.concurrent.thread
 
+/**
+ * 설정·권한 화면.
+ *
+ * 실제 캡처와 번역은 [CaptureService]가 맡고, 여기서는 다른 앱 위에 표시 권한과
+ * 화면 공유 허용을 받아 서비스를 띄우는 일만 합니다.
+ */
 class MainActivity : Activity() {
     private lateinit var resultView: TextView
     private lateinit var endpointView: EditText
     private lateinit var partialView: CheckBox
-    private var projection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
+    private lateinit var testView: TextView
     private val handler = Handler(Looper.getMainLooper())
+
+    // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
+    // 2=화면 공유를 이미 요청함(허용/거부 후 다시 자동으로 묻지 않음)
+    private var permissionStage = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,11 +55,20 @@ class MainActivity : Activity() {
         }
         root.addView(endpointView)
         root.addView(Button(this).apply {
+            text = "번역 서버 확인"
+            setOnClickListener { checkEndpoint() }
+        })
+        testView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(0xFF555555.toInt())
+        }
+        root.addView(testView)
+        root.addView(Button(this).apply {
             text = "플로팅 버튼 띄우기"
             setOnClickListener { requestCapture() }
         })
         resultView = TextView(this).apply {
-            text = "버튼을 누르고 화면 공유를 허용한 뒤, 번역할 화면으로 이동하세요. 3초 뒤 캡처합니다."
+            text = "버튼을 누르고 화면 공유를 허용한 뒤, 번역할 화면으로 이동하세요."
             textSize = 16f
             setTextIsSelectable(true)
         }
@@ -78,10 +77,6 @@ class MainActivity : Activity() {
         // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
         handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
     }
-
-    // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
-    // 2=화면 공유를 이미 요청함(허용/거부 후 다시 자동으로 묻지 않음)
-    private var permissionStage = 0
 
     private fun checkPermissionsOnLaunch() {
         if (permissionStage != 0) return
@@ -126,7 +121,7 @@ class MainActivity : Activity() {
             .putString("endpoint", endpointView.text.toString().trim())
             .apply()
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
-            as MediaProjectionManager
+            as android.media.projection.MediaProjectionManager
         startActivityForResult(manager.createScreenCaptureIntent(), 1001)
     }
 
@@ -136,11 +131,11 @@ class MainActivity : Activity() {
             resultView.text = "화면 공유가 허용되지 않았습니다."
             return
         }
-        // Android 14+에서는 mediaProjection 타입 포그라운드 서비스를
-        // 먼저 시작(startForeground)한 뒤에 getMediaProjection을 불러야
-        // 합니다. 순서가 반대면 SecurityException으로 죽어 플로팅
-        // 버튼이 뜨지 않습니다. 그래서 결과 코드와 데이터를 서비스에
-        // 넘기고, 서비스가 startForeground 후 객체를 만듭니다.
+        // Android 14+에서는 mediaProjection 타입 포그라운드 서비스를 먼저
+        // 시작(startForeground)한 뒤에 getMediaProjection을 불러야 합니다.
+        // 순서가 반대면 SecurityException으로 죽어 플로팅 버튼이 뜨지 않습니다.
+        // 그래서 결과 코드와 데이터를 서비스에 넘기고, 서비스가 startForeground
+        // 후 객체를 만듭니다.
         ProjectionHolder.endpoint = endpointView.text.toString().trim()
         val serviceIntent = Intent(this, CaptureService::class.java).apply {
             putExtra("resultCode", resultCode)
@@ -151,128 +146,30 @@ class MainActivity : Activity() {
         } else {
             startService(serviceIntent)
         }
-        resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분 번역을 고르세요."
+        resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분/원문 위치 번역을 고르세요."
         moveTaskToBack(true)
     }
 
-    private fun capture() {
-        val proj = projection ?: return
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
-        val reader = ImageReader.newInstance(
-            width, height, PixelFormat.RGBA_8888, 2
-        )
-        imageReader = reader
-        virtualDisplay = proj.createVirtualDisplay(
-            "screen-translate", width, height, metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface, null, handler
-        )
-        handler.postDelayed({
-            val image = reader.acquireLatestImage()
-            if (image == null) {
-                showResult("캡처에 실패했습니다. 다시 시도해 주세요.")
-                cleanup()
-                return@postDelayed
-            }
-            val plane = image.planes[0]
-            val rowPadding = plane.rowStride - plane.pixelStride * width
-            val bitmap = Bitmap.createBitmap(
-                width + rowPadding / plane.pixelStride, height,
-                Bitmap.Config.ARGB_8888
-            )
-            bitmap.copyPixelsFromBuffer(plane.buffer)
-            image.close()
-            cleanup()
-            val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
-            val target = if (partialView.isChecked) {
-                Bitmap.createBitmap(
-                    cropped, width / 5, height / 4,
-                    width * 3 / 5, height / 2
-                )
-            } else cropped
-            recognize(target)
-        }, 700)
-    }
-
-    private fun cleanup() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        projection?.stop()
-        projection = null
-        stopService(Intent(this, CaptureService::class.java))
-    }
-
-    private fun recognize(bitmap: Bitmap) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        val recognizers = listOf(
-            TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        )
-        val results = mutableListOf<String>()
-        var remaining = recognizers.size
-        for (recognizer in recognizers) {
-            recognizer.process(image)
-                .addOnSuccessListener { text ->
-                    if (text.text.isNotBlank()) results.add(text.text)
-                }
-                .addOnCompleteListener {
-                    remaining--
-                    if (remaining == 0) {
-                        val merged = results.distinct()
-                            .maxByOrNull { it.length } ?: ""
-                        if (merged.isBlank()) {
-                            showResult("글자를 찾지 못했습니다.")
-                        } else {
-                            translate(merged)
-                        }
-                    }
-                }
-        }
-    }
-
-    private fun translate(source: String) {
-        showResult("인식 결과:\n$source\n\n번역 중...")
+    /** 설정한 번역 서버가 응답하는지 짧은 문장으로 확인합니다. */
+    private fun checkEndpoint() {
         val endpoint = endpointView.text.toString().trim()
-        thread {
-            val translated = try {
-                val url = if (endpoint.isNotBlank()) {
-                    endpoint + "?q=" + URLEncoder.encode(source, "UTF-8") +
-                        "&langpair=zh|ko"
-                } else {
-                    "https://api.mymemory.translated.net/get?q=" +
-                        URLEncoder.encode(source.take(450), "UTF-8") +
-                        "&langpair=zh|ko"
-                }
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 10000
-                conn.readTimeout = 15000
-                val body = conn.inputStream.bufferedReader().readText()
-                JSONObject(body).optJSONObject("responseData")
-                    ?.optString("translatedText")?.ifBlank { null }
-                    ?: body
-            } catch (e: Exception) {
-                "번역 서버 연결 실패: ${e.message}\n중국에서 막히면 설정에 다른 번역 서버 주소를 넣어 주세요."
-            }
+        getSharedPreferences("tr_prefs", MODE_PRIVATE).edit()
+            .putString("endpoint", endpoint)
+            .putBoolean("partial", partialView.isChecked)
+            .apply()
+        ProjectionHolder.endpoint = endpoint
+        testView.text = "확인 중..."
+        Thread({
+            val started = System.currentTimeMillis()
+            val translated = TranslationClient.translate("你好", endpoint)
+            val elapsed = System.currentTimeMillis() - started
             handler.post {
-                showResult("인식 결과:\n$source\n\n번역:\n$translated")
+                testView.text = if (translated == null) {
+                    "번역 서버 응답 없음 (${elapsed}ms). 주소를 확인해 주세요."
+                } else {
+                    "정상 · 你好 → $translated (${elapsed}ms)"
+                }
             }
-        }
-    }
-
-    private fun showResult(text: String) {
-        handler.post {
-            resultView.text = text
-            val intent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            }
-            startActivity(intent)
-        }
+        }, "endpoint-check").start()
     }
 }
