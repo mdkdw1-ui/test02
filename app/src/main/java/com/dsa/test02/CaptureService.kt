@@ -85,42 +85,54 @@ class CaptureService : Service() {
     }
 
     private fun showFloatButton() {
-        val button = Button(this).apply {
-            text = "번역"
-            setOnClickListener { toggleMenu() }
-        }
-        val params = overlayParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 24
-            y = 300
-        }
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        button.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX; downY = event.rawY
-                    startX = params.x; startY = params.y
-                    false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(event.rawX - downX) > 12 || abs(event.rawY - downY) > 12) {
-                        params.x = startX - (event.rawX - downX).toInt()
-                        params.y = startY + (event.rawY - downY).toInt()
-                        windowManager.updateViewLayout(button, params)
-                        true
-                    } else false
-                }
-                else -> false
-            }
-        }
-        floatButton = button
-        windowManager.addView(button, params)
+    val button = Button(this).apply {
+    text = "번역"
+    setOnClickListener {
+    try {
+    toggleMenu()
+    } catch (: Exception) {
+    }
+    }
+    }
+    val params = overlayParams(
+    WindowManager.LayoutParams.WRAP_CONTENT,
+    WindowManager.LayoutParams.WRAP_CONTENT
+    ).apply {
+    gravity = Gravity.TOP or Gravity.END
+    x = 24
+    y = 300
+    }
+    var downX = 0f
+    var downY = 0f
+    var startX = 0
+    var startY = 0
+    button.setOnTouchListener { , event ->
+    when (event.action) {
+    MotionEvent.ACTION_DOWN -> {
+    downX = event.rawX; downY = event.rawY
+    startX = params.x; startY = params.y
+    false
+    }
+    MotionEvent.ACTION_MOVE -> {
+    if (abs(event.rawX - downX) > 12 || abs(event.rawY - downY) > 12) {
+    params.x = startX - (event.rawX - downX).toInt()
+    params.y = startY + (event.rawY - downY).toInt()
+    try {
+    windowManager.updateViewLayout(button, params)
+    } catch (: Exception) {
+    }
+    true
+    } else false
+    }
+    else -> false
+    }
+    }
+    try {
+    windowManager.addView(button, params)
+    floatButton = button
+    } catch (: Exception) {
+    floatButton = null
+    }
     }
 
     private fun toggleMenu() {
@@ -153,12 +165,21 @@ class CaptureService : Service() {
             x = 24
             y = 420
         }
-        menuView = menu
-        windowManager.addView(menu, params)
+        try {
+            windowManager.addView(menu, params)
+            menuView = menu
+        } catch (_: Exception) {
+            menuView = null
+        }
     }
 
     private fun removeMenu() {
-        menuView?.let { windowManager.removeView(it) }
+        menuView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
         menuView = null
     }
 

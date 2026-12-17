@@ -23,6 +23,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
@@ -47,8 +49,15 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("tr_prefs", MODE_PRIVATE)
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
+        orientation = LinearLayout.VERTICAL
+        setPadding(32, 32, 32, 32)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+        val bars = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+        )
+        v.setPadding(32 + bars.left, 32 + bars.top, 32 + bars.right, 32 + bars.bottom)
+        insets
         }
         root.addView(TextView(this).apply {
             text = "화면 글자 인식 + 자동 번역\n중국어·한국어·영어 화면을 캡처해 글자를 읽고 한국어로 번역합니다. OCR은 기기 안에서 처리됩니다."
