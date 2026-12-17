@@ -241,11 +241,26 @@ class CaptureService : Service() {
     }
 
     private fun ensureDisplay(): ImageReader? {
-        imageReader?.let { return it }
-        val projection = ProjectionHolder.projection ?: return null
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
+        // 화면을 돌리면 가로·세로가 바뀌므로 캡처 크기를 맞춥니다.
+        imageReader?.let { reader ->
+            if (metrics.widthPixels == captureWidth &&
+                metrics.heightPixels == captureHeight
+            ) {
+                return reader
+            }
+            captureWidth = metrics.widthPixels
+            captureHeight = metrics.heightPixels
+            runCatching {
+                virtualDisplay?.resize(
+                    captureWidth, captureHeight, metrics.densityDpi
+                )
+            }
+            return reader
+        }
+        val projection = ProjectionHolder.projection ?: return null
         captureWidth = metrics.widthPixels
         captureHeight = metrics.heightPixels
         val reader = ImageReader.newInstance(
