@@ -13,3 +13,4 @@ local.properties
 release.keystore
 /app/build
 .kotlin/
+hs_err_pid*.log
