@@ -94,6 +94,7 @@ class CaptureService : Service() {
 
     // v1.26: 카드 탭으로 복사하는 투명 터치 창들(카드 자리만 차지)
     private val cardTouchLayers = ArrayList<View>()
+    private var cardLayerSignature = 0
     private var cardTapEnabled = true
 
     // v1.26: 최근 번역 기록 · 결과 창 원문/번역문 전환
@@ -1746,30 +1747,39 @@ class CaptureService : Service() {
      * 창 전체를 터치 가능하게 만들면 아래 앱을 조작할 수 없으므로 카드 크기만큼만 얹습니다.
      */
     private fun rebuildCardTouchLayers(blocks: List<TranslatedBlock>) {
-        clearCardTouchLayers()
-        if (!cardTapEnabled || blocks.isEmpty()) return
+        if (!cardTapEnabled || blocks.isEmpty()) {
+            clearCardTouchLayers()
+            return
+        }
         if (!::windowManager.isInitialized) return
         val screen = physicalDisplaySize()
         val boxes = blocks.map { block ->
             ScreenBox(block.rect.left, block.rect.top, block.rect.right, block.rect.bottom)
         }
+        // 번역이 줄마다 도착할 때마다 창을 다시 만들면 화면이 버벅입니다.
+        // 카드 자리(좌표)가 그대로면 그대로 두고, 복사할 때 최신 번역문을 읽습니다.
+        val signature = boxes.fold(boxes.size) { acc, box -> acc * 31 + box.hashCode() }
+        if (signature == cardLayerSignature && cardTouchLayers.isNotEmpty()) return
+        clearCardTouchLayers()
+        cardLayerSignature = signature
         val layers = BlockTapSpec.planLayers(boxes, screen.x, screen.y)
         for (box in layers) {
             val index = BlockTapSpec.indexAt(
                 boxes, box.left + box.width / 2f, box.top + box.height / 2f
             )
-            val block = blocks.getOrNull(index) ?: continue
-            addCardTouchLayer(box, block, blocks.size)
+            if (index < 0) continue
+            addCardTouchLayer(box, index, blocks.size)
         }
     }
 
     private fun clearCardTouchLayers() {
+        cardLayerSignature = 0
         if (cardTouchLayers.isEmpty()) return
         for (view in cardTouchLayers) removeOverlay(view)
         cardTouchLayers.clear()
     }
 
-    private fun addCardTouchLayer(box: ScreenBox, block: TranslatedBlock, total: Int) {
+    private fun addCardTouchLayer(box: ScreenBox, index: Int, total: Int) {
         val layer = View(this)
         val params = overlayParams(
             box.width,
@@ -1791,7 +1801,8 @@ class CaptureService : Service() {
                     val longPress = BlockTapSpec.isLongPress(
                         downAt, SystemClock.uptimeMillis()
                     )
-                    copyBlock(block, original = longPress, total = total)
+                    // 창을 만든 뒤 번역문이 바뀌었을 수 있으니 누를 때 최신 블록을 읽습니다.
+                    lastBlocks.getOrNull(index)?.let { copyBlock(it, original = longPress, total = total) }
                     true
                 }
                 else -> true
