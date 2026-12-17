@@ -13,7 +13,9 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
@@ -40,7 +42,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -66,7 +67,8 @@ import kotlin.math.min
  */
 class CaptureService : Service() {
     private lateinit var windowManager: WindowManager
-    private var floatButton: Button? = null
+    private var floatButton: TranslateBubbleView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
     private var menuView: LinearLayout? = null
     private var regionView: RegionView? = null
     private var resultView: ScrollView? = null
@@ -125,7 +127,11 @@ class CaptureService : Service() {
         exiting = false
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel("capture", "화면 캡처", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                AppBrand.NOTIFICATION_CHANNEL,
+                NotificationManager.IMPORTANCE_LOW
+            )
         )
         val stopIntent = Intent(this, CaptureService::class.java).setAction(ACTION_STOP)
         val stopPending = PendingIntent.getService(
@@ -139,10 +145,11 @@ class CaptureService : Service() {
             "종료",
             stopPending
         ).build()
-        val notification = Notification.Builder(this, "capture")
-            .setContentTitle("화면번역")
-            .setContentText("플로팅 버튼으로 번역")
+        val notification = Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle(AppBrand.NOTIFICATION_TITLE)
+            .setContentText(AppBrand.NOTIFICATION_TEXT)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setColor(FloatingUiSpec.COL_INDIGO)
             .addAction(stopAction)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -206,6 +213,7 @@ class CaptureService : Service() {
             floatButton?.visibility = View.VISIBLE
         }
         if (floatButton == null) showFloatButton()
+        updateBubbleState()
         Translator.preload()
         isRunning = true
         return START_NOT_STICKY
@@ -220,6 +228,7 @@ class CaptureService : Service() {
         mainHandler.post {
             if (exiting) return@post
             floatButton?.visibility = View.VISIBLE
+            updateBubbleState()
             showStatus("화면 공유가 끝났습니다. 번역 버튼을 누르면 다시 허용할 수 있습니다.", autoHideMs = 4_000)
         }
     }
@@ -270,49 +279,110 @@ class CaptureService : Service() {
         runCatching { windowManager.removeView(view) }
     }
 
+    private fun bubbleState(): FloatingUiSpec.BubbleState = when {
+        ProjectionHolder.projection == null -> FloatingUiSpec.BubbleState.IDLE
+        capturing -> FloatingUiSpec.BubbleState.WORKING
+        else -> FloatingUiSpec.BubbleState.READY
+    }
+
+    private fun updateBubbleState() {
+        val state = bubbleState()
+        floatButton?.state = state
+        (menuStateView)?.text = FloatingUiSpec.statusLabel(state)
+    }
+
+    /**
+     * 플로팅 번역 버블.
+     *
+     * 기본 버튼 대신 앱 아이콘과 같은 모티프를 그린 원형 버블을 띄웁니다.
+     * 끌어서 옮기면 화면 밖으로 나가지 않게 자르고, 손을 떼면 가까운 가장자리에 붙습니다.
+     */
     private fun showFloatButton() {
-        val button = Button(this).apply {
-            text = "번역"
-            setOnClickListener { toggleMenu() }
+        val bubble = TranslateBubbleView(this).apply {
+            state = bubbleState()
+            contentDescription = "${AppBrand.NAME} 번역 버튼"
+            isClickable = true
         }
-        val params = overlayParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT
-        ).apply {
+        val sizePx = dpInt(FloatingUiSpec.BUBBLE_SIZE_DP.toFloat())
+        val marginPx = dpInt(FloatingUiSpec.BUBBLE_MARGIN_DP.toFloat())
+        val screen = physicalDisplaySize()
+        val params = overlayParams(sizePx, sizePx).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 300
+            x = marginPx
+            y = (screen.y * 0.32f).toInt().coerceAtMost(screen.y - sizePx - marginPx)
         }
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
-        button.setOnTouchListener { _, event ->
-            when (event.action) {
+        var dragging = false
+        bubble.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX; downY = event.rawY
                     startX = params.x; startY = params.y
-                    false
+                    dragging = false
+                    view.isPressed = true
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (abs(event.rawX - downX) > 12 || abs(event.rawY - downY) > 12) {
-                        params.x = startX + (event.rawX - downX).toInt()
-                        params.y = startY + (event.rawY - downY).toInt()
-                        runCatching { windowManager.updateViewLayout(button, params) }
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragging &&
+                        (abs(dx) > dp(FloatingUiSpec.BUBBLE_DRAG_SLOP_DP) ||
+                            abs(dy) > dp(FloatingUiSpec.BUBBLE_DRAG_SLOP_DP))
+                    ) {
+                        dragging = true
+                        view.isPressed = false
+                        removeMenu()
+                    }
+                    if (dragging) {
+                        val moved = FloatingUiSpec.clamp(
+                            startX + dx.toInt(), startY + dy.toInt(),
+                            sizePx, sizePx, screen.x, screen.y, marginPx
+                        )
+                        params.x = moved.x
+                        params.y = moved.y
+                        runCatching { windowManager.updateViewLayout(bubble, params) }
                         true
-                    } else false
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    if (dragging) {
+                        // 손을 떼면 화면 가장자리로 살짝 붙입니다(가장자리 스냅).
+                        val settled = FloatingUiSpec.settle(
+                            params.x, params.y, sizePx, sizePx, screen.x, screen.y,
+                            marginPx, dpInt(FloatingUiSpec.BUBBLE_EDGE_SNAP_DP.toFloat())
+                        )
+                        params.x = settled.x
+                        params.y = settled.y
+                        runCatching { windowManager.updateViewLayout(bubble, params) }
+                        dragging = false
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        toggleMenu()
+                    }
+                    true
                 }
                 else -> false
             }
         }
         try {
-            windowManager.addView(button, params)
-            floatButton = button
+            windowManager.addView(bubble, params)
+            floatButton = bubble
+            bubbleParams = params
         } catch (e: RuntimeException) {
             floatButton = null
+            bubbleParams = null
             toast("플로팅 버튼 실패: ${e.message}")
         }
     }
+
+    // ------------------------------------------------------------- menu
+
+    private var menuStateView: TextView? = null
 
     private fun toggleMenu() {
         if (menuView != null) {
@@ -324,63 +394,151 @@ class CaptureService : Service() {
             requestProjectionFromUser()
             return
         }
-        val menu = LinearLayout(this).apply {
+        val menuWidthPx = dpInt(FloatingUiSpec.MENU_WIDTH_DP.toFloat())
+        val corner = dp(FloatingUiSpec.MENU_CORNER_DP)
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xEE222222.toInt())
-            setPadding(16, 16, 16, 16)
-            addView(Button(context).apply {
-                text = "전체 화면 번역"
-                setOnClickListener { removeMenu(); capture(null) }
-            })
-            addView(Button(context).apply {
-                text = "부분 화면 번역 (영역 지정)"
-                setOnClickListener { removeMenu(); selectRegion() }
-            })
-            addView(Button(context).apply {
-                text = "원문 위치에 번역 표시"
-                setOnClickListener {
-                    removeMenu(); blockMode = true; capture(null)
-                }
-            })
-            addView(Button(context).apply {
-                text = "번역 상자 지우기"
-                setOnClickListener { removeMenu(); clearBlocks() }
-            })
-            addView(Button(context).apply {
-                text = "언어·엔진 설정"
-                setOnClickListener {
-                    removeMenu()
-                    runCatching {
-                        startActivity(
-                            Intent(this@CaptureService, MainActivity::class.java)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        )
-                    }
-                }
-            })
-            addView(Button(context).apply {
-                text = "종료"
-                setOnClickListener { removeMenu(); exitService() }
-            })
-            addView(Button(context).apply {
-                text = "닫기"
-                setOnClickListener { removeMenu() }
-            })
+            background = roundedBackground(
+                FloatingUiSpec.COL_CARD, corner,
+                FloatingUiSpec.COL_CARD_STROKE, dp(FloatingUiSpec.OVERLAY_STROKE_DP)
+            )
+            elevation = dp(14)
+            setPadding(dpInt(8f), dpInt(10f), dpInt(8f), dpInt(8f))
         }
-        val params = overlayParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 24
-            y = 420
+        card.addView(menuHeader())
+        card.addView(menuRow(MenuIconKind.FULL, "전체 화면 번역") {
+            removeMenu(); capture(null)
+        })
+        card.addView(menuRow(MenuIconKind.AREA, "부분 화면 번역") {
+            removeMenu(); selectRegion()
+        })
+        card.addView(menuRow(MenuIconKind.TEXT, "원문 위치에 표시") {
+            removeMenu(); blockMode = true; capture(null)
+        })
+        card.addView(menuRow(MenuIconKind.CLEAR, "번역 상자 지우기") {
+            removeMenu(); clearBlocks()
+        })
+        card.addView(menuRow(MenuIconKind.SETTINGS, "언어·엔진 설정") {
+            removeMenu()
+            runCatching {
+                startActivity(
+                    Intent(this@CaptureService, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                )
+            }
+        })
+        card.addView(menuDivider())
+        card.addView(menuRow(MenuIconKind.POWER, "완전 종료", FloatingUiSpec.COL_CORAL) {
+            removeMenu(); exitService()
+        })
+        card.addView(menuRow(MenuIconKind.CLOSE, "닫기") { removeMenu() })
+
+        val params = overlayParams(menuWidthPx, WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            val bubble = bubbleParams
+            x = bubble?.x ?: 24
+            y = bubble?.y ?: 420
         }
         try {
-            windowManager.addView(menu, params)
-            menuView = menu
+            windowManager.addView(card, params)
+            menuView = card
+            floatButton?.menuOpen = true
+            updateBubbleState()
+            // 실제 높이를 잰 뒤 버블 옆으로 자리를 잡습니다(가장자리에서는 반대쪽).
+            card.post {
+                if (menuView !== card) return@post
+                val bubble = bubbleParams
+                val sizePx = dpInt(FloatingUiSpec.BUBBLE_SIZE_DP.toFloat())
+                val screen = physicalDisplaySize()
+                val position = FloatingUiSpec.menuPosition(
+                    bubble = FloatingUiSpec.Position(bubble?.x ?: 0, bubble?.y ?: 0),
+                    bubbleSize = sizePx,
+                    menuWidth = if (card.width > 0) card.width else menuWidthPx,
+                    menuHeight = if (card.height > 0) card.height else sizePx * 8,
+                    screenWidth = screen.x,
+                    screenHeight = screen.y,
+                    gapPx = dpInt(FloatingUiSpec.MENU_GAP_DP.toFloat()),
+                    marginPx = dpInt(FloatingUiSpec.MENU_MARGIN_DP.toFloat())
+                )
+                params.x = position.x
+                params.y = position.y
+                runCatching { windowManager.updateViewLayout(card, params) }
+            }
         } catch (_: RuntimeException) {
             menuView = null
+            menuStateView = null
         }
+    }
+
+    /** 메뉴 맨 위: 앱 이름과 현재 상태 칩. */
+    private fun menuHeader(): View {
+        val chip = TextView(this).apply {
+            text = FloatingUiSpec.statusLabel(bubbleState())
+            setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+            textSize = 10.5f
+            setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
+            background = roundedBackground(0x1FFFFFFF, dp(9f))
+        }
+        menuStateView = chip
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(8f), 0, dpInt(6f), dpInt(6f))
+            addView(TextView(context).apply {
+                text = AppBrand.NAME
+                setTextColor(FloatingUiSpec.COL_TEXT)
+                textSize = 13.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(chip)
+        }
+    }
+
+    private fun menuDivider(): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, dpInt(1f)
+        ).apply { setMargins(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f)) }
+        setBackgroundColor(0x1AFFFFFF)
+    }
+
+    private fun menuRow(
+        kind: MenuIconKind,
+        label: String,
+        accent: Int? = null,
+        onClick: () -> Unit
+    ): View {
+        val tint = accent ?: FloatingUiSpec.COL_TEXT
+        val icon = MenuIconView(this).apply {
+            this.kind = kind
+            color = tint
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(10f), 0, dpInt(12f), 0)
+            background = rippleBackground(
+                if (accent != null) 0x14FF6B6B else 0x00000000,
+                dp(14f),
+                if (accent != null) 0x33FF6B6B else 0x2EFFFFFF
+            )
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP.toFloat())
+            )
+            addView(icon, LinearLayout.LayoutParams(dpInt(20f), dpInt(20f)).apply {
+                marginEnd = dpInt(10f)
+            })
+            addView(TextView(context).apply {
+                text = label
+                setTextColor(tint)
+                textSize = 13.5f
+                maxLines = 1
+            })
+            setOnClickListener { onClick() }
+        }
+        return row
     }
 
     /**
@@ -406,6 +564,8 @@ class CaptureService : Service() {
     private fun removeMenu() {
         removeOverlay(menuView)
         menuView = null
+        menuStateView = null
+        floatButton?.menuOpen = false
     }
 
     private fun toast(message: String) {
@@ -418,11 +578,15 @@ class CaptureService : Service() {
         statusView = null
         val view = TextView(this).apply {
             this.text = text
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xEE000000.toInt())
-            textSize = 13f
-            setPadding(24, 12, 24, 12)
+            setTextColor(FloatingUiSpec.COL_TEXT)
+            textSize = 12.5f
+            setPadding(dpInt(18f), dpInt(9f), dpInt(18f), dpInt(9f))
             gravity = Gravity.CENTER
+            background = roundedBackground(
+                0xE6121826.toInt(), dp(FloatingUiSpec.STATUS_CORNER_DP),
+                FloatingUiSpec.COL_OVERLAY_STROKE, dp(1f)
+            )
+            elevation = dp(10)
         }
         val params = overlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -430,7 +594,7 @@ class CaptureService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 260
+            y = dpInt(96f)
         }
         try {
             windowManager.addView(view, params)
@@ -461,26 +625,56 @@ class CaptureService : Service() {
         private var endX = 0f
         private var endY = 0f
         private var dragging = false
-        private val border = Paint().apply {
-            color = Color.YELLOW
+        private val selection = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x14FFFFFF
+        }
+        private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = FloatingUiSpec.COL_SKY
             style = Paint.Style.STROKE
-            strokeWidth = 6f
+            strokeWidth = dp(2.5f)
+            pathEffect = DashPathEffect(floatArrayOf(dp(10f), dp(7f)), 0f)
         }
+        private val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+        }
+        private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD9121826.toInt() }
         private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 42f
+            color = FloatingUiSpec.COL_TEXT
+            textSize = dp(14f)
         }
+        private val hintRect = RectF()
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            canvas.drawColor(0x55000000)
+            canvas.drawColor(0x66081018)
             if (dragging) {
-                canvas.drawRect(
-                    min(startX, endX), min(startY, endY),
-                    max(startX, endX), max(startY, endY), border
-                )
+                val l = min(startX, endX)
+                val t = min(startY, endY)
+                val r = max(startX, endX)
+                val b = max(startY, endY)
+                val radius = dp(14f)
+                canvas.drawRoundRect(l, t, r, b, radius, radius, selection)
+                canvas.drawRoundRect(l, t, r, b, radius, radius, border)
+                val h = dp(4f)
+                canvas.drawCircle(l, t, h, handle)
+                canvas.drawCircle(r, t, h, handle)
+                canvas.drawCircle(l, b, h, handle)
+                canvas.drawCircle(r, b, h, handle)
             } else {
-                canvas.drawText("번역할 영역을 드래그하세요", 60f, 120f, hint)
+                val text = "번역할 영역을 드래그하세요"
+                val padX = dp(20f)
+                val width = hint.measureText(text) + padX * 2
+                val height = dp(44f)
+                val left = (getWidth() - width) / 2f
+                hintRect.set(left, dp(56f), left + width, dp(56f) + height)
+                canvas.drawRoundRect(hintRect, height / 2, height / 2, hintBg)
+                canvas.drawText(
+                    text,
+                    hintRect.left + padX,
+                    hintRect.centerY() + dp(5f),
+                    hint
+                )
             }
         }
 
@@ -698,6 +892,7 @@ class CaptureService : Service() {
             return
         }
         capturing = true
+        floatButton?.state = FloatingUiSpec.BubbleState.WORKING
         if (!force) lastRegion = region
         val config = TranslationConfigStore.load(
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
@@ -970,6 +1165,7 @@ class CaptureService : Service() {
         val view = blockOverlay ?: createBlockOverlay() ?: return
         view.setBlocks(blocks, physicalDisplaySize().x)
         hideStatus()
+        updateBubbleState()
     }
 
     private fun createBlockOverlay(): BlockOverlayView? {
@@ -1060,25 +1256,35 @@ class CaptureService : Service() {
         private var screenWidthPx = 0
         private val origin = IntArray(2)
         private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE8111111.toInt()
+            color = FloatingUiSpec.COL_OVERLAY_BG
         }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = FloatingUiSpec.COL_OVERLAY_STROKE
+        }
+        private val cornerPx = context.dp(FloatingUiSpec.OVERLAY_CORNER_DP)
+        private val edgePx = context.dp(FloatingUiSpec.OVERLAY_STROKE_DP)
 
         fun setBlocks(blocks: List<TranslatedBlock>, screenWidth: Int) {
             items.clear()
             screenWidthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
             val widthPx = screenWidthPx
+            val pad = context.dp(3f)
+            borderPaint.strokeWidth = edgePx
             for (block in blocks) {
                 val rect = block.rect
                 if (rect.width() <= 0 || rect.height() <= 0) continue
                 val available = (widthPx - rect.left - 4).coerceAtLeast(64)
-                val boxWidth = min(max(rect.width(), 96), available).toFloat()
+                val boxWidth = min(max(rect.width(), 96) + pad * 2f, available.toFloat())
                 val plan = BlockTextLayout.plan(
                     textLength = block.translated.length,
                     boxWidthPx = boxWidth.toInt(),
                     boxHeightPx = rect.height(),
                     maxFontPx = rect.height() * 0.82f
                 )
-                val textWidth = (boxWidth - plan.padXPx * 2).toInt().coerceAtLeast(16)
+                val padX = plan.padXPx + pad
+                val padY = plan.padYPx + pad * 0.5f
+                val textWidth = (boxWidth - padX * 2).toInt().coerceAtLeast(16)
                 // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
                 val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.WHITE
@@ -1096,7 +1302,7 @@ class CaptureService : Service() {
                     .build()
                 val boxHeight = max(
                     rect.height().toFloat(),
-                    min(plan.boxHeightPx.toFloat(), layout.height + plan.padYPx * 2)
+                    min(plan.boxHeightPx.toFloat(), layout.height + padY * 2)
                 )
                 items.add(
                     Item(
@@ -1107,8 +1313,8 @@ class CaptureService : Service() {
                             rect.top + boxHeight
                         ),
                         layout = layout,
-                        padX = plan.padXPx,
-                        padY = plan.padYPx
+                        padX = padX,
+                        padY = padY
                     )
                 )
             }
@@ -1134,7 +1340,8 @@ class CaptureService : Service() {
             canvas.save()
             canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
             for (item in items) {
-                canvas.drawRoundRect(item.box, 8f, 8f, boxPaint)
+                canvas.drawRoundRect(item.box, cornerPx, cornerPx, boxPaint)
+                canvas.drawRoundRect(item.box, cornerPx, cornerPx, borderPaint)
                 canvas.save()
                 canvas.translate(item.box.left + item.padX, item.box.top + item.padY)
                 item.layout.draw(canvas)
@@ -1149,46 +1356,68 @@ class CaptureService : Service() {
     private fun showResult(text: String, footer: String? = null) {
         removeOverlay(resultView)
         hideStatus()
+        updateBubbleState()
+        val corner = dp(22f)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xF2222222.toInt())
-            setPadding(28, 28, 28, 28)
+            background = roundedBackground(
+                FloatingUiSpec.COL_CARD, corner,
+                FloatingUiSpec.COL_CARD_STROKE, dp(1f)
+            )
+            elevation = dp(16)
+            setPadding(dpInt(20f), dpInt(18f), dpInt(20f), dpInt(14f))
+        }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(MenuIconView(context).apply {
+                kind = MenuIconKind.TEXT
+                color = FloatingUiSpec.COL_SKY
+            }, LinearLayout.LayoutParams(dpInt(18f), dpInt(18f)).apply { marginEnd = dpInt(8f) })
             addView(TextView(context).apply {
-                this.text = text
-                setTextColor(Color.WHITE)
-                textSize = 16f
-                setTextIsSelectable(true)
+                this.text = "번역 결과"
+                setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+                textSize = 11.5f
             })
-            if (footer != null) {
-                addView(TextView(context).apply {
-                    this.text = footer
-                    setTextColor(0xFF9E9E9E.toInt())
-                    textSize = 12f
-                })
-            }
-            addView(Button(context).apply {
-                this.text = "다시 번역"
-                setOnClickListener { capture(lastRegion, force = true) }
-            })
-            addView(Button(context).apply {
-                this.text = "복사"
-                setOnClickListener {
-                    val clipboard = getSystemService(ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("번역", text))
-                    showStatus("복사했습니다", autoHideMs = 1_500)
-                }
-            })
-            addView(Button(context).apply {
-                this.text = "닫기"
-                setOnClickListener {
-                    removeOverlay(resultView)
-                    resultView = null
-                }
+        })
+        panel.addView(TextView(this).apply {
+            this.text = text
+            setTextColor(FloatingUiSpec.COL_TEXT)
+            textSize = 16f
+            setLineSpacing(dp(4f), 1f)
+            setPadding(0, dpInt(10f), 0, dpInt(6f))
+            setTextIsSelectable(true)
+        })
+        if (footer != null) {
+            panel.addView(TextView(this).apply {
+                this.text = footer
+                setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+                textSize = 11.5f
+                setPadding(0, 0, 0, dpInt(8f))
             })
         }
-        val scroll = ScrollView(this).apply { addView(panel) }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dpInt(8f), 0, 0)
+            addView(resultAction("다시 번역", primary = false) { capture(lastRegion, force = true) })
+            addView(resultAction("복사", primary = false) {
+                val clipboard = getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("번역", text))
+                showStatus("복사했습니다", autoHideMs = 1_500)
+            })
+            addView(resultAction("닫기", primary = true) {
+                removeOverlay(resultView)
+                resultView = null
+            })
+        })
+        val scroll = ScrollView(this).apply {
+            addView(panel)
+            isFillViewport = false
+        }
+        val widthPx = (resources.displayMetrics.widthPixels * 0.9).toInt()
         val params = overlayParams(
-            (resources.displayMetrics.widthPixels * 0.9).toInt(),
+            widthPx,
             WindowManager.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.CENTER
@@ -1200,6 +1429,27 @@ class CaptureService : Service() {
             resultView = null
         }
     }
+
+    /** 결과 카드의 알약 버튼. */
+    private fun resultAction(label: String, primary: Boolean, onClick: () -> Unit): View =
+        TextView(this).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(if (primary) 0xFF10131C.toInt() else FloatingUiSpec.COL_TEXT)
+            setPadding(dpInt(16f), dpInt(9f), dpInt(16f), dpInt(9f))
+            background = if (primary) {
+                gradientDrawable(radiusPx = dp(16f))
+            } else {
+                rippleBackground(0x14FFFFFF, dp(16f), 0x33FFFFFF, FloatingUiSpec.COL_CARD_STROKE, dp(1f))
+            }
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dpInt(6f) }
+            setOnClickListener { onClick() }
+        }
 
     /** 플로팅 버튼·번역 상자·화면 공유를 모두 정리하고 서비스를 완전히 종료합니다. */
     private fun exitService() {
@@ -1264,6 +1514,9 @@ class CaptureService : Service() {
         private const val FRAME_TIMEOUT_MS = 1_500L
         private const val BLOCK_RENDER_INTERVAL_MS = 100L
         private const val ACTION_STOP = "com.dsa.test02.ACTION_STOP"
+
+        /** 알림 채널 id. 기존 사용자의 채널 설정을 유지하려고 값을 그대로 둡니다. */
+        private const val NOTIFICATION_CHANNEL_ID = "capture"
         private const val MOTION_POLL_MS = 220L
         private const val MOTION_MASK_PAD_PX = 8
     }

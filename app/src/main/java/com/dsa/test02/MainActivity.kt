@@ -63,11 +63,19 @@ class MainActivity : Activity() {
             setPadding(32, 32, 32, 32)
         }
         content.addView(TextView(this).apply {
-            text = "화면 글자 인식 + 자동 번역\n" +
+            text = AppBrand.titleWithVersion()
+            textSize = 21f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF1B1F2A.toInt())
+        })
+        content.addView(TextView(this).apply {
+            text = AppBrand.HEADER_SUBTITLE + "\n" +
                 "화면을 캡처해 글자를 읽고 선택한 언어로 번역합니다. OCR은 기기 안에서 처리되고, " +
                 "번역은 로컬(ML Kit) 우선, 모델이 없으면 Microsoft Edge 무료 번역(키·결제 없음, " +
                 "중국에서도 동작) → MyMemory 순서로 동작합니다."
-            textSize = 16f
+            textSize = 14f
+            setTextColor(0xFF4A5160.toInt())
+            setPadding(0, 4, 0, 8)
         })
 
         content.addView(sectionLabel("화면 원문 언어 (OCR)"))
