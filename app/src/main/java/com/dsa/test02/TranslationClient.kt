@@ -40,6 +40,14 @@ object TranslationClient {
         Thread(runnable, "translation-worker").apply { isDaemon = true }
     }
 
+    /**
+     * 배치 묶음 안에서 줄을 나눠 보낼 때 쓰는 별도 풀.
+     * [pool] 스레드가 자기 풀의 작업을 기다리면(교착) 번역이 멈추므로 분리했습니다.
+     */
+    private val fanout = Executors.newFixedThreadPool(MAX_PARALLEL) { runnable ->
+        Thread(runnable, "translation-fanout").apply { isDaemon = true }
+    }
+
     fun cached(text: String, config: TranslationConfig): String? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
@@ -246,7 +254,7 @@ object TranslationClient {
             }
         }
         if (jobs.isEmpty()) return leftovers
-        val futures = jobs.map { (text, source) -> pool.submit(Callable { fetcher(text, source) }) }
+        val futures = jobs.map { (text, source) -> fanout.submit(Callable { fetcher(text, source) }) }
         jobs.forEachIndexed { index, job ->
             val translated = runCatching { futures[index].get() }.getOrNull()
                 ?.trim()?.takeIf { it.isNotEmpty() }
@@ -262,7 +270,7 @@ object TranslationClient {
 
     private fun poolMap(texts: List<String>, mapper: (String) -> String?): List<String?> {
         if (texts.isEmpty()) return emptyList()
-        val futures = texts.map { text -> pool.submit(Callable { mapper(text) }) }
+        val futures = texts.map { text -> fanout.submit(Callable { mapper(text) }) }
         return futures.map { future -> runCatching { future.get() }.getOrNull() }
     }
 
