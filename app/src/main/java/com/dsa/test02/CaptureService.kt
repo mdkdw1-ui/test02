@@ -20,6 +20,7 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -32,6 +33,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -75,6 +77,18 @@ class CaptureService : Service() {
     private var blockOverlay: BlockOverlayView? = null
     private var statusView: TextView? = null
 
+    // v1.24: 마지막 성공 번역 기억(방금 번역 다시 보기), 움직임 숨김 판단, 버블 제스처
+    private val recall = TranslationRecall()
+    private val motionTracker = MotionHideTracker()
+    private val bubbleTaps = BubbleTapTracker()
+    private val bubbleTapRunnable = Runnable {
+        if (bubbleTaps.confirmSingleTap(SystemClock.uptimeMillis())) toggleMenu()
+    }
+
+    /** 사용자가 '번역 고정'을 켜 두면 화면이 움직여도 번역 상자를 숨기지 않습니다. */
+    @Volatile
+    private var pinned = false
+
     // Android 14+에서는 MediaProjection 하나로 VirtualDisplay를 한 번만 만들 수
     // 있어, 디스플레이와 리더를 서비스가 사는 동안 유지하고 재사용합니다.
     private var virtualDisplay: VirtualDisplay? = null
@@ -103,7 +117,7 @@ class CaptureService : Service() {
         override fun run() {
             if (!motionWatchActive) return
             pollMotionFrame()
-            if (motionWatchActive) captureHandler.postDelayed(this, MOTION_POLL_MS)
+            if (motionWatchActive) captureHandler.postDelayed(this, MotionHidePolicy.POLL_MS)
         }
     }
 
@@ -300,7 +314,8 @@ class CaptureService : Service() {
     private fun showFloatButton() {
         val bubble = TranslateBubbleView(this).apply {
             state = bubbleState()
-            contentDescription = "${AppBrand.NAME} 번역 버튼"
+            contentDescription =
+                "${AppBrand.NAME} 번역 버튼 · 한 번 누르면 메뉴, 두 번 누르면 바로 번역, 길게 누르면 방금 번역 다시 보기"
             isClickable = true
         }
         val sizePx = dpInt(FloatingUiSpec.BUBBLE_SIZE_DP.toFloat())
@@ -316,13 +331,27 @@ class CaptureService : Service() {
         var startX = 0
         var startY = 0
         var dragging = false
+        var longPressed = false
+        // v1.24: 길게 누르기 = 방금 번역 다시 보기(드래그로 판정되면 취소).
+        val longPressRunnable = Runnable {
+            if (!dragging && !longPressed) {
+                longPressed = true
+                bubbleTaps.cancel()
+                mainHandler.removeCallbacks(bubbleTapRunnable)
+                bubble.isPressed = false
+                removeMenu()
+                showLastTranslation()
+            }
+        }
         bubble.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX; downY = event.rawY
                     startX = params.x; startY = params.y
                     dragging = false
+                    longPressed = false
                     view.isPressed = true
+                    mainHandler.postDelayed(longPressRunnable, BubbleGestureSpec.LONG_PRESS_MS)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -334,6 +363,9 @@ class CaptureService : Service() {
                     ) {
                         dragging = true
                         view.isPressed = false
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        bubbleTaps.cancel()
+                        mainHandler.removeCallbacks(bubbleTapRunnable)
                         removeMenu()
                     }
                     if (dragging) {
@@ -350,6 +382,7 @@ class CaptureService : Service() {
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
                     view.isPressed = false
                     if (dragging) {
                         // 손을 떼면 화면 가장자리로 살짝 붙입니다(가장자리 스냅).
@@ -361,8 +394,16 @@ class CaptureService : Service() {
                         params.y = settled.y
                         runCatching { windowManager.updateViewLayout(bubble, params) }
                         dragging = false
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        toggleMenu()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP && !longPressed) {
+                        // 한 번 탭이면 두 번 탭일 가능성을 잠깐 기다렸다가 메뉴를 열고,
+                        // 두 번째 탭이 곧바로 오면 메뉴 없이 전체 번역을 시작합니다.
+                        if (bubbleTaps.onTap(SystemClock.uptimeMillis())) {
+                            mainHandler.removeCallbacks(bubbleTapRunnable)
+                            triggerFullTranslate()
+                        } else {
+                            mainHandler.removeCallbacks(bubbleTapRunnable)
+                            mainHandler.postDelayed(bubbleTapRunnable, BubbleGestureSpec.DOUBLE_TAP_MS)
+                        }
                     }
                     true
                 }
@@ -406,6 +447,10 @@ class CaptureService : Service() {
             setPadding(dpInt(8f), dpInt(10f), dpInt(8f), dpInt(8f))
         }
         card.addView(menuHeader())
+        // v1.24: 상단에 다시 보기·고정을 둡니다.
+        card.addView(recallRow())
+        card.addView(pinRow())
+        card.addView(menuDivider())
         card.addView(menuRow(MenuIconKind.FULL, "전체 화면 번역") {
             removeMenu(); capture(null)
         })
@@ -495,6 +540,71 @@ class CaptureService : Service() {
         }
     }
 
+    /** 메뉴 위쪽: 방금 번역 다시 보기(기억해 둔 번역이 있을 때만 또렷하게). */
+    private fun recallRow(): View {
+        val available = recall.isAvailable
+        return menuRow(
+            MenuIconKind.RECALL,
+            recall.label(),
+            tint = if (available) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT_DIM,
+            dimmed = !available
+        ) {
+            removeMenu()
+            showLastTranslation()
+        }
+    }
+
+    /** 메뉴 위쪽: 번역 고정 토글. 켜 두면 화면이 움직여도 번역 상자가 유지됩니다. */
+    private fun pinRow(): View {
+        val value = TextView(this).apply {
+            text = if (pinned) "켜짐" else "꺼짐"
+            setTextColor(if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT_DIM)
+            textSize = 11f
+            setPadding(dpInt(9f), dpInt(3f), dpInt(9f), dpInt(3f))
+            background = roundedBackground(if (pinned) 0x2E2CB2F8 else 0x1FFFFFFF, dp(10f))
+        }
+        val icon = MenuIconView(this).apply {
+            kind = MenuIconKind.PIN
+            color = if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(10f), 0, dpInt(12f), 0)
+            background = rippleBackground(0x00000000, dp(14f), 0x2EFFFFFF)
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP.toFloat())
+            )
+            addView(icon, LinearLayout.LayoutParams(dpInt(20f), dpInt(20f)).apply {
+                marginEnd = dpInt(10f)
+            })
+            addView(TextView(context).apply {
+                text = "번역 고정"
+                setTextColor(FloatingUiSpec.COL_TEXT)
+                textSize = 13.5f
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+            addView(value)
+            setOnClickListener {
+                pinned = !pinned
+                value.text = if (pinned) "켜짐" else "꺼짐"
+                value.setTextColor(if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT_DIM)
+                value.background =
+                    roundedBackground(if (pinned) 0x2E2CB2F8 else 0x1FFFFFFF, dp(10f))
+                icon.color = if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
+                // 고정을 풀면 다시 유예 시간부터 셉니다(끄자마자 사라지지 않게).
+                if (!pinned) motionTracker.restart(SystemClock.uptimeMillis())
+                updateBubbleState()
+                showStatus(
+                    if (pinned) "번역 고정 켜짐 · 화면이 움직여도 유지" else "번역 고정 꺼짐 · 화면이 움직이면 숨김",
+                    autoHideMs = 1_800
+                )
+            }
+        }
+    }
+
     private fun menuDivider(): View = View(this).apply {
         layoutParams = LinearLayout.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, dpInt(1f)
@@ -506,12 +616,16 @@ class CaptureService : Service() {
         kind: MenuIconKind,
         label: String,
         accent: Int? = null,
+        tint: Int? = null,
+        dimmed: Boolean = false,
         onClick: () -> Unit
     ): View {
-        val tint = accent ?: FloatingUiSpec.COL_TEXT
+        val baseTint = tint ?: accent ?: FloatingUiSpec.COL_TEXT
+        // 기억해 둔 번역이 없을 때는 눌러도 되는지 한눈에 보이도록 흐리게 그립니다.
+        val shown = if (dimmed) (baseTint and 0x00FFFFFF) or 0x66000000 else baseTint
         val icon = MenuIconView(this).apply {
             this.kind = kind
-            color = tint
+            color = shown
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -532,7 +646,7 @@ class CaptureService : Service() {
             })
             addView(TextView(context).apply {
                 text = label
-                setTextColor(tint)
+                setTextColor(shown)
                 textSize = 13.5f
                 maxLines = 1
             })
@@ -1059,6 +1173,10 @@ class CaptureService : Service() {
                         cachedBlocks = blocks
                         capturing = false
                         pendingBlockRender = null
+                        if (blocks.isNotEmpty()) {
+                            // v1.24: 지워지거나 닫혀도 바로 다시 볼 수 있게 마지막 성공 번역을 기억합니다.
+                            recall.recordBlocks(blocks, blocks.size, SystemClock.uptimeMillis())
+                        }
                         mainHandler.post {
                             if (blocks.isEmpty()) {
                                 showResult(if (failures > 0) "번역 서버 연결 실패" else "글자를 찾지 못했습니다.")
@@ -1083,6 +1201,9 @@ class CaptureService : Service() {
                 Translator.translateText(text, config) { translated, translateMs ->
                     cachedText = translated
                     capturing = false
+                    if (translated.isNotBlank()) {
+                        recall.recordText(translated, SystemClock.uptimeMillis())
+                    }
                     mainHandler.post {
                         showResult(translated, statusText(ocrMs, translateMs, 0, 0))
                     }
@@ -1137,6 +1258,69 @@ class CaptureService : Service() {
 
     // ------------------------------------------------------- block overlay
 
+    /**
+     * v1.24: 방금 성공한 번역을 OCR·번역 API 없이 그대로 다시 보여 줍니다.
+     *
+     * 화면이 바뀌었거나 움직여서 번역이 지워진 뒤에도 바로 복원되도록,
+     * 마지막 성공 결과만 따로 기억해 두고 그대로 그립니다.
+     */
+    private fun showLastTranslation() {
+        val entry = recall.peek()
+        if (entry == null) {
+            showStatus("방금 번역이 없습니다 · 먼저 한 번 번역해 주세요", autoHideMs = 2_000)
+            return
+        }
+        when (entry.kind) {
+            TranslationRecall.Kind.BLOCKS -> {
+                @Suppress("UNCHECKED_CAST")
+                val blocks = entry.payload as? List<TranslatedBlock>
+                if (blocks.isNullOrEmpty()) {
+                    showStatus("방금 번역이 없습니다 · 먼저 한 번 번역해 주세요", autoHideMs = 2_000)
+                    return
+                }
+                removeOverlay(resultView)
+                resultView = null
+                blockMode = false
+                // 지금 화면을 새 기준으로 삼아야 다시 보자마자 움직임으로 숨기지 않습니다.
+                blockAnchorGrid = sampleLiveFrame() ?: blockAnchorGrid
+                showBlocks(blocks)
+                showStatus("방금 번역을 다시 표시했습니다 · ${blocks.size}줄", autoHideMs = 1_800)
+                armMotionWatch()
+            }
+            TranslationRecall.Kind.TEXT -> {
+                val text = entry.payload as? String
+                if (text.isNullOrBlank()) {
+                    showStatus("방금 번역이 없습니다 · 먼저 한 번 번역해 주세요", autoHideMs = 2_000)
+                    return
+                }
+                showResult(text, "방금 번역 · 캐시에서 표시")
+            }
+            TranslationRecall.Kind.NONE ->
+                showStatus("방금 번역이 없습니다 · 먼저 한 번 번역해 주세요", autoHideMs = 2_000)
+        }
+    }
+
+    /** 버블 두 번 탭: 메뉴를 거치지 않고 바로 전체 화면 번역. */
+    private fun triggerFullTranslate() {
+        removeMenu()
+        blockMode = false
+        if (ProjectionHolder.projection == null) {
+            requestProjectionFromUser()
+            return
+        }
+        // 같은 화면이면 OCR·번역 없이 캐시로 곱바로 보여 줍니다.
+        capture(null)
+    }
+
+    /** OCR 없이 지금 화면 프레임에서 밝기 격자만 다시 떠 둡니다(다시 보기 뒤 움직임 감시 기준). */
+    private fun sampleLiveFrame(): LuminanceGrid? {
+        val reader = imageReader ?: return null
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+        val grid = runCatching { ScreenMotionPolicy.sampleImage(image) }.getOrNull()
+        image.close()
+        return grid
+    }
+
     private fun clearBlocks() {
         stopMotionWatch()
         pendingBlockRender = null
@@ -1190,8 +1374,9 @@ class CaptureService : Service() {
 
     /**
      * 번역 상자가 다 뜬 뒤 화면 변화 감시를 켭니다.
-     * 이미 살아 있는 MediaProjection ImageReader 프레임을 220ms 간격으로 표본만 읽어
-     * 기준 화면(blockAnchorGrid)과 비교하고, 우리 상자가 덮은 칸은 빼고 봅니다.
+     * 이미 살아 있는 MediaProjection ImageReader 프레임을 [MotionHidePolicy.POLL_MS] 간격으로
+     * 표본만 읽어 기준 화면(blockAnchorGrid)과 비교하고, 우리 상자가 덮은 칸은 빼고 봅니다.
+     * v1.24: 유예 시간·연속 횟수·고정 상태는 [MotionHideTracker]가 판단합니다.
      */
     private fun armMotionWatch() {
         stopMotionWatch()
@@ -1203,11 +1388,12 @@ class CaptureService : Service() {
         viewScreenRect(statusView)?.let { rects.add(it) }
         viewScreenRect(floatButton)?.let { rects.add(it) }
         motionVisible = ScreenMotionPolicy.maskForRects(
-            ScreenMotionPolicy.GRID, anchor.width, anchor.height, rects, MOTION_MASK_PAD_PX
+            ScreenMotionPolicy.GRID, anchor.width, anchor.height, rects, MotionHidePolicy.MASK_PAD_PX
         )
+        motionTracker.restart(SystemClock.uptimeMillis())
         motionWatchActive = true
         captureHandler.removeCallbacks(motionPollRunnable)
-        captureHandler.postDelayed(motionPollRunnable, MOTION_POLL_MS)
+        captureHandler.postDelayed(motionPollRunnable, MotionHidePolicy.POLL_MS)
     }
 
     private fun stopMotionWatch() {
@@ -1225,6 +1411,8 @@ class CaptureService : Service() {
 
     private fun pollMotionFrame() {
         if (!motionWatchActive || capturing || exiting) return
+        // 고정 중에는 프레임을 읽지도 않습니다(CPU·배터리 절약).
+        if (pinned) return
         val reader = imageReader ?: return
         val anchor = blockAnchorGrid ?: return
         val visible = motionVisible ?: return
@@ -1233,17 +1421,27 @@ class CaptureService : Service() {
         image.close()
         if (live == null) return
         val changed = ScreenMotionPolicy.changedFraction(anchor, live, visible)
-        if (ScreenMotionPolicy.shouldHide(changed)) {
+        val decision = motionTracker.evaluate(SystemClock.uptimeMillis(), changed, pinned)
+        if (decision.shouldHide) {
             motionWatchActive = false
             mainHandler.post {
                 if (exiting) return@post
                 clearBlocks()
-                showStatus("화면이 움직여 번역을 숨겼습니다", autoHideMs = 1_800)
+                showStatus(
+                    "화면이 움직여 번역을 숨겼습니다 · 메뉴나 버블 길게 누르기로 다시 보기",
+                    autoHideMs = 2_200
+                )
             }
         }
     }
 
-    /** 원문 위치에 번역문을 그리는 전체 화면 뷰(창 하나). */
+    /**
+     * 원문 위치에 번역문을 그리는 전체 화면 뷰(창 하나).
+     *
+     * v1.24: 뒤 원문이 비치지 않게 배경을 96% 불투명 다크 네이비로 덮고,
+     * 스카이블루 테두리·부드러운 그림자·고대비 미디엄 글자로 다듬었습니다.
+     * 모양값은 [BlockOverlayStyle] 에 모아 두어 단위 테스트로 검증합니다.
+     */
     private class BlockOverlayView(context: Context) : View(context) {
         private class Item(
             val box: RectF,
@@ -1256,53 +1454,79 @@ class CaptureService : Service() {
         private var screenWidthPx = 0
         private val origin = IntArray(2)
         private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = FloatingUiSpec.COL_OVERLAY_BG
+            color = BlockOverlayStyle.BACKGROUND
+        }
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BlockOverlayStyle.SHADOW
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = FloatingUiSpec.COL_OVERLAY_STROKE
+            color = BlockOverlayStyle.BORDER
         }
-        private val cornerPx = context.dp(FloatingUiSpec.OVERLAY_CORNER_DP)
-        private val edgePx = context.dp(FloatingUiSpec.OVERLAY_STROKE_DP)
+        private val cornerPx = context.dp(BlockOverlayStyle.CORNER_DP)
+        private val edgePx = context.dp(BlockOverlayStyle.BORDER_DP)
+        private val shadowOffsetPx = context.dp(BlockOverlayStyle.SHADOW_OFFSET_DP)
+        private val shadowSpreadPx = context.dp(BlockOverlayStyle.SHADOW_SPREAD_DP)
+        private val minPadX = context.dp(BlockOverlayStyle.MIN_PAD_X_DP)
+        private val minPadY = context.dp(BlockOverlayStyle.MIN_PAD_Y_DP)
+        private val lineSpacingExtra = context.dp(BlockOverlayStyle.LINE_SPACING_EXTRA_DP)
+        private val minBoxWidth = context.dp(BlockOverlayStyle.MIN_BOX_WIDTH_DP)
+        private val minFontPx =
+            max(BlockTextLayout.MIN_FONT_PX, context.dp(BlockOverlayStyle.MIN_FONT_DP))
+        private val shadowRect = RectF()
 
         fun setBlocks(blocks: List<TranslatedBlock>, screenWidth: Int) {
             items.clear()
             screenWidthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
             val widthPx = screenWidthPx
-            val pad = context.dp(3f)
             borderPaint.strokeWidth = edgePx
             for (block in blocks) {
                 val rect = block.rect
                 if (rect.width() <= 0 || rect.height() <= 0) continue
                 val available = (widthPx - rect.left - 4).coerceAtLeast(64)
-                val boxWidth = min(max(rect.width(), 96) + pad * 2f, available.toFloat())
-                val plan = BlockTextLayout.plan(
+                val baseWidth = min(max(rect.width().toFloat(), minBoxWidth), available.toFloat())
+                var plan = BlockTextLayout.plan(
+                    textLength = block.translated.length,
+                    boxWidthPx = baseWidth.toInt(),
+                    boxHeightPx = rect.height(),
+                    maxFontPx = rect.height() * 0.82f,
+                    minFontPx = minFontPx
+                )
+                // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
+                val padX = max(plan.padXPx, minPadX)
+                val padY = max(plan.padYPx, minPadY)
+                val boxWidth = min(
+                    max(baseWidth, plan.boxWidthPx + (padX - plan.padXPx) * 2f),
+                    available.toFloat()
+                )
+                plan = BlockTextLayout.plan(
                     textLength = block.translated.length,
                     boxWidthPx = boxWidth.toInt(),
                     boxHeightPx = rect.height(),
-                    maxFontPx = rect.height() * 0.82f
+                    maxFontPx = rect.height() * 0.82f,
+                    minFontPx = minFontPx
                 )
-                val padX = plan.padXPx + pad
-                val padY = plan.padYPx + pad * 0.5f
-                val textWidth = (boxWidth - padX * 2).toInt().coerceAtLeast(16)
+                val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
                 // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
                 val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.WHITE
+                    color = BlockOverlayStyle.TEXT
                     isSubpixelText = true
+                    isFakeBoldText = true
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     textSize = plan.fontPx
                 }
                 val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
                 val layout = StaticLayout.Builder
                     .obtain(block.translated, 0, block.translated.length, paint, textWidth)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(0f, BlockTextLayout.LINE_SPACING)
+                    .setLineSpacing(lineSpacingExtra, BlockOverlayStyle.LINE_SPACING_MULT)
                     .setIncludePad(false)
                     .setMaxLines(maxLines)
                     .setEllipsize(TextUtils.TruncateAt.END)
                     .build()
                 val boxHeight = max(
                     rect.height().toFloat(),
-                    min(plan.boxHeightPx.toFloat(), layout.height + padY * 2)
+                    min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
                 )
                 items.add(
                     Item(
@@ -1340,6 +1564,7 @@ class CaptureService : Service() {
             canvas.save()
             canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
             for (item in items) {
+                drawSoftShadow(canvas, item.box)
                 canvas.drawRoundRect(item.box, cornerPx, cornerPx, boxPaint)
                 canvas.drawRoundRect(item.box, cornerPx, cornerPx, borderPaint)
                 canvas.save()
@@ -1348,6 +1573,25 @@ class CaptureService : Service() {
                 canvas.restore()
             }
             canvas.restore()
+        }
+
+        /**
+         * 하드웨어 캔버스에서는 도형에 블러 그림자(setShadowLayer)가 적용되지 않아,
+         * 바깥으로 점점 퍼지는 반투명 라운드 사각형을 겹쳐 부드러운 그림자를 흉내 냅니다.
+         */
+        private fun drawSoftShadow(canvas: Canvas, box: RectF) {
+            val baseAlpha = Color.alpha(BlockOverlayStyle.SHADOW)
+            if (baseAlpha <= 0) return
+            val rgb = BlockOverlayStyle.SHADOW and 0x00FFFFFF
+            for (layer in BlockOverlayStyle.SHADOW_LAYERS downTo 1) {
+                val grow = shadowSpreadPx * layer
+                shadowRect.set(box)
+                shadowRect.inset(-grow, -grow)
+                shadowRect.offset(0f, shadowOffsetPx * (1f + layer * 0.2f))
+                shadowPaint.color = rgb or ((baseAlpha / (layer + 1)) shl 24)
+                val radius = cornerPx + grow
+                canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
+            }
         }
     }
 
@@ -1455,6 +1699,10 @@ class CaptureService : Service() {
     private fun exitService() {
         exiting = true
         stopMotionWatch()
+        motionTracker.reset()
+        bubbleTaps.cancel()
+        mainHandler.removeCallbacks(bubbleTapRunnable)
+        pinned = false
         mainHandler.removeCallbacksAndMessages(null)
         hideStatus()
         removeMenu()
@@ -1483,6 +1731,9 @@ class CaptureService : Service() {
         isRunning = false
         capturing = false
         stopMotionWatch()
+        motionTracker.reset()
+        bubbleTaps.cancel()
+        mainHandler.removeCallbacks(bubbleTapRunnable)
         mainHandler.removeCallbacksAndMessages(null)
         releaseDisplay()
         listOf(floatButton, menuView, regionView, resultView, blockOverlay, statusView).forEach { view ->
@@ -1517,7 +1768,5 @@ class CaptureService : Service() {
 
         /** 알림 채널 id. 기존 사용자의 채널 설정을 유지하려고 값을 그대로 둡니다. */
         private const val NOTIFICATION_CHANNEL_ID = "capture"
-        private const val MOTION_POLL_MS = 220L
-        private const val MOTION_MASK_PAD_PX = 8
     }
 }

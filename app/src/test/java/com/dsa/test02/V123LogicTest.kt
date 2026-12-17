@@ -47,17 +47,17 @@ class V123LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("123", code)
-        assertEquals("1.23", name)
+        assertEquals("124", code)
+        assertEquals("1.24", name)
         assertEquals(AppBrand.VERSION_CODE, code!!.toInt())
         assertEquals(AppBrand.VERSION_NAME, name)
     }
 
     @Test
-    fun versionIsNewerThan122() {
-        assertEquals(123, AppBrand.VERSION_CODE)
-        assertTrue(AppBrand.VERSION_CODE > 122)
-        assertEquals("1.23", AppBrand.VERSION_NAME)
+    fun versionIsNewerThan123() {
+        assertEquals(124, AppBrand.VERSION_CODE)
+        assertTrue(AppBrand.VERSION_CODE > 123)
+        assertEquals("1.24", AppBrand.VERSION_NAME)
     }
 
     // ------------------------------------------------------------ 아이콘 자산

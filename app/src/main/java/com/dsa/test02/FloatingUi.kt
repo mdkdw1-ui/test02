@@ -23,15 +23,15 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.23"
-    const val VERSION_CODE = 123
+    const val VERSION_NAME = "1.24"
+    const val VERSION_CODE = 124
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
     const val HEADER_TITLE = NAME
     const val HEADER_SUBTITLE = "화면 글자 인식 + 자동 번역"
 
-    /** 메인 화면 제목: `My 화면번역 v1.23` */
+    /** 메인 화면 제목: `My 화면번역 v1.24` */
     fun titleWithVersion(): String = "$NAME v$VERSION_NAME"
 }
 
@@ -371,7 +371,7 @@ class TranslateBubbleView(context: Context) : View(context) {
 
 // -------------------------------------------------------------- menu icons
 
-enum class MenuIconKind { FULL, AREA, TEXT, CLEAR, SETTINGS, POWER, CLOSE }
+enum class MenuIconKind { FULL, AREA, TEXT, CLEAR, RECALL, PIN, SETTINGS, POWER, CLOSE }
 
 /** 메뉴 줄 앞에 놓는 작은 선 아이콘(이모지·기본 버튼 대신 직접 그립니다). */
 class MenuIconView(context: Context) : View(context) {
@@ -436,6 +436,28 @@ class MenuIconView(context: Context) : View(context) {
                 glyph.color = color
                 glyph.textSize = s * 0.78f
                 canvas.drawText("文", cx, cy + s * 0.28f, glyph)
+            }
+            MenuIconKind.RECALL -> {
+                // 시계를 거꾸로 도는 화살표: 방금 번역 다시 보기
+                val rr = s * 0.30f
+                canvas.drawArc(RectF(cx - rr, cy - rr, cx + rr, cy + rr), 40f, 280f, false, stroke)
+                val tipX = cx + rr * 0.78f
+                val tipY = cy - rr * 0.62f
+                canvas.drawLine(tipX, tipY, tipX - s * 0.16f, tipY, stroke)
+                canvas.drawLine(tipX, tipY, tipX, tipY + s * 0.16f, stroke)
+                canvas.drawLine(cx, cy, cx, cy - s * 0.16f, stroke)
+                canvas.drawLine(cx, cy, cx + s * 0.13f, cy, stroke)
+            }
+            MenuIconKind.PIN -> {
+                // 머리핀: 번역 고정
+                canvas.save()
+                canvas.rotate(35f, cx, cy)
+                canvas.drawRoundRect(
+                    RectF(cx - s * 0.13f, cy - s * 0.34f, cx + s * 0.13f, cy + s * 0.16f),
+                    s * 0.13f, s * 0.13f, stroke
+                )
+                canvas.drawLine(cx, cy + s * 0.16f, cx, cy + s * 0.36f, stroke)
+                canvas.restore()
             }
             MenuIconKind.CLEAR -> {
                 canvas.save()
