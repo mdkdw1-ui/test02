@@ -70,6 +70,11 @@ class CaptureService : Service() {
         return START_STICKY
     }
 
+    private fun removeOverlay(view: View?) {
+        if (view == null || !::windowManager.isInitialized) return
+        runCatching { windowManager.removeView(view) }
+    }
+
     private fun overlayParams(width: Int, height: Int): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -112,15 +117,19 @@ class CaptureService : Service() {
                     if (abs(event.rawX - downX) > 12 || abs(event.rawY - downY) > 12) {
                         params.x = startX - (event.rawX - downX).toInt()
                         params.y = startY + (event.rawY - downY).toInt()
-                        windowManager.updateViewLayout(button, params)
+                        runCatching { windowManager.updateViewLayout(button, params) }
                         true
                     } else false
                 }
                 else -> false
             }
         }
-        floatButton = button
-        windowManager.addView(button, params)
+        try {
+            windowManager.addView(button, params)
+            floatButton = button
+        } catch (_: RuntimeException) {
+            floatButton = null
+        }
     }
 
     private fun toggleMenu() {
@@ -153,12 +162,16 @@ class CaptureService : Service() {
             x = 24
             y = 420
         }
-        menuView = menu
-        windowManager.addView(menu, params)
+        try {
+            windowManager.addView(menu, params)
+            menuView = menu
+        } catch (_: RuntimeException) {
+            menuView = null
+        }
     }
 
     private fun removeMenu() {
-        menuView?.let { windowManager.removeView(it) }
+        removeOverlay(menuView)
         menuView = null
     }
 
@@ -202,7 +215,7 @@ class CaptureService : Service() {
                         min(startX, endX).toInt(), min(startY, endY).toInt(),
                         max(startX, endX).toInt(), max(startY, endY).toInt()
                     )
-                    windowManager.removeView(this)
+                    removeOverlay(this)
                     regionView = null
                     if (rect.width() > 40 && rect.height() > 40) {
                         capture(rect)
@@ -220,7 +233,11 @@ class CaptureService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT
         )
-        windowManager.addView(view, params)
+        try {
+            windowManager.addView(view, params)
+        } catch (_: RuntimeException) {
+            regionView = null
+        }
     }
 
     private fun ensureDisplay(): ImageReader? {
@@ -257,7 +274,7 @@ class CaptureService : Service() {
         }
         floatButton?.visibility = View.INVISIBLE
         // 이전 번역 결과 패널이 캡처에 섞이지 않게 함께 숨깁니다.
-        resultView?.let { windowManager.removeView(it) }
+        removeOverlay(resultView)
         resultView = null
         handler.postDelayed({
             val reader = ensureDisplay()
@@ -307,7 +324,7 @@ class CaptureService : Service() {
     }
 
     private fun showResult(text: String) {
-        resultView?.let { windowManager.removeView(it) }
+        removeOverlay(resultView)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xF2222222.toInt())
@@ -320,7 +337,7 @@ class CaptureService : Service() {
             addView(Button(context).apply {
                 this.text = "닫기"
                 setOnClickListener {
-                    resultView?.let { windowManager.removeView(it) }
+                    removeOverlay(resultView)
                     resultView = null
                 }
             })
@@ -332,8 +349,12 @@ class CaptureService : Service() {
         ).apply {
             gravity = Gravity.CENTER
         }
-        resultView = scroll
-        windowManager.addView(scroll, params)
+        try {
+            windowManager.addView(scroll, params)
+            resultView = scroll
+        } catch (_: RuntimeException) {
+            resultView = null
+        }
     }
 
     override fun onDestroy() {
@@ -342,7 +363,7 @@ class CaptureService : Service() {
         imageReader?.close()
         imageReader = null
         listOf(floatButton, menuView, regionView, resultView).forEach { view ->
-            view?.let { runCatching { windowManager.removeView(it) } }
+            removeOverlay(view)
         }
         super.onDestroy()
     }
