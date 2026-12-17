@@ -14,8 +14,8 @@ defaultConfig {
 applicationId = "com.dsa.test02"
 minSdk = 26
 targetSdk = 34
-versionCode = 112
-versionName = "1.12"
+versionCode = 120
+versionName = "1.20"
 }
 signingConfigs {
 if (hasKeystore) {
@@ -60,5 +60,7 @@ implementation("com.google.android.material:material:1.12.0")
 implementation("com.google.mlkit:text-recognition:16.0.1")
 implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+implementation("com.google.mlkit:translate:17.0.3")
     testImplementation("junit:junit:4.13.2")
 }

@@ -9,24 +9,32 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 
 /**
  * 설정·권한 화면.
  *
  * 실제 캡처와 번역은 [CaptureService]가 맡고, 여기서는 다른 앱 위에 표시 권한과
- * 화면 공유 허용을 받아 서비스를 띄우는 일만 합니다.
+ * 화면 공유 허용을 받아 서비스를 띄우는 일, 그리고 언어·번역 엔진 설정을 다룹니다.
  */
 class MainActivity : Activity() {
     private lateinit var resultView: TextView
     private lateinit var endpointView: EditText
+    private lateinit var baiduAppIdView: EditText
+    private lateinit var baiduKeyView: EditText
     private lateinit var partialView: CheckBox
     private lateinit var testView: TextView
+    private lateinit var modelView: TextView
+    private lateinit var sourceSpinner: Spinner
+    private lateinit var targetSpinner: Spinner
+    private lateinit var engineSpinner: Spinner
     private val handler = Handler(Looper.getMainLooper())
 
     // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
@@ -35,35 +43,89 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("tr_prefs", MODE_PRIVATE)
-        val root = LinearLayout(this).apply {
+        val prefs = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+        val config = TranslationConfigStore.load(prefs)
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
         }
-        root.addView(TextView(this).apply {
-            text = "화면 글자 인식 + 자동 번역\n중국어·한국어·영어 화면을 캡처해 글자를 읽고 한국어로 번역합니다. OCR은 기기 안에서 처리됩니다."
+        content.addView(TextView(this).apply {
+            text = "화면 글자 인식 + 자동 번역\n" +
+                "화면을 캡처해 글자를 읽고 선택한 언어로 번역합니다. OCR은 기기 안에서 처리되고, " +
+                "번역은 로컬(ML Kit) 우선으로 동작합니다."
             textSize = 16f
         })
+
+        content.addView(sectionLabel("화면 원문 언어 (OCR)"))
+        sourceSpinner = buildSpinner(
+            LanguageCatalog.sourceCodes,
+            { LanguageCatalog.displayName(it) },
+            LanguageCatalog.sourceCodes.indexOf(config.sourceLang)
+        )
+        content.addView(sourceSpinner)
+
+        content.addView(sectionLabel("번역할 언어"))
+        targetSpinner = buildSpinner(
+            LanguageCatalog.targetCodes,
+            { LanguageCatalog.displayName(it) },
+            LanguageCatalog.targetCodes.indexOf(config.targetLang)
+        )
+        content.addView(targetSpinner)
+
+        content.addView(sectionLabel("번역 엔진"))
+        engineSpinner = buildSpinner(
+            TranslationEngines.all,
+            { TranslationEngines.displayName(it) },
+            TranslationEngines.all.indexOf(config.engine)
+        )
+        content.addView(engineSpinner)
+
+        content.addView(sectionLabel("사용자 번역 서버 주소 (비우면 기본 서버)"))
+        endpointView = EditText(this).apply {
+            hint = "https://... (MyMemory 형식 q, langpair)"
+            setText(config.endpoint)
+        }
+        content.addView(endpointView)
+
+        content.addView(sectionLabel("바이두 번역 APPID / 키 (바이두 엔진일 때)"))
+        baiduAppIdView = EditText(this).apply {
+            hint = "APPID"
+            setText(config.baiduAppId)
+        }
+        content.addView(baiduAppIdView)
+        baiduKeyView = EditText(this).apply {
+            hint = "키(secretKey)"
+            setText(config.baiduKey)
+        }
+        content.addView(baiduKeyView)
+
         partialView = CheckBox(this).apply {
             text = "부분 화면만 (가운데 영역)"
             isChecked = prefs.getBoolean("partial", false)
         }
-        root.addView(partialView)
-        endpointView = EditText(this).apply {
-            hint = "번역 서버 주소 (비우면 기본 서버)"
-            setText(prefs.getString("endpoint", ""))
+        content.addView(partialView)
+
+        content.addView(Button(this).apply {
+            text = "로컬(ML Kit) 번역 모델 받기"
+            setOnClickListener { downloadLocalModels() }
+        })
+        modelView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(0xFF555555.toInt())
         }
-        root.addView(endpointView)
-        root.addView(Button(this).apply {
-            text = "번역 서버 확인"
+        content.addView(modelView)
+
+        content.addView(Button(this).apply {
+            text = "번역 엔진 확인"
             setOnClickListener { checkEndpoint() }
         })
         testView = TextView(this).apply {
             textSize = 13f
             setTextColor(0xFF555555.toInt())
         }
-        root.addView(testView)
-        root.addView(Button(this).apply {
+        content.addView(testView)
+
+        content.addView(Button(this).apply {
             text = "플로팅 버튼 띄우기"
             setOnClickListener { requestCapture() }
         })
@@ -72,10 +134,59 @@ class MainActivity : Activity() {
             textSize = 16f
             setTextIsSelectable(true)
         }
-        root.addView(ScrollView(this).apply { addView(resultView) })
-        setContentView(root)
+        content.addView(resultView)
+
+        setContentView(ScrollView(this).apply { addView(content) })
         // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
         handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
+    }
+
+    private fun sectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(0xFF444444.toInt())
+        setPadding(0, 18, 0, 4)
+    }
+
+    private fun <T> buildSpinner(items: List<T>, label: (T) -> String, selection: Int): Spinner =
+        Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                items.map(label)
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            setSelection(selection.coerceIn(0, (items.size - 1).coerceAtLeast(0)))
+        }
+
+    private fun currentConfig(): TranslationConfig {
+        val source = LanguageCatalog.sourceCodes.getOrElse(sourceSpinner.selectedItemPosition) {
+            LanguageCatalog.AUTO
+        }
+        val target = LanguageCatalog.targetCodes.getOrElse(targetSpinner.selectedItemPosition) {
+            LanguageCatalog.KO
+        }
+        val engine = TranslationEngines.all.getOrElse(engineSpinner.selectedItemPosition) {
+            TranslationEngines.AUTO
+        }
+        return TranslationConfig(
+            sourceLang = source,
+            targetLang = target,
+            engine = engine,
+            endpoint = endpointView.text.toString().trim(),
+            baiduAppId = baiduAppIdView.text.toString().trim(),
+            baiduKey = baiduKeyView.text.toString().trim()
+        )
+    }
+
+    private fun persistConfig(): TranslationConfig {
+        val config = currentConfig()
+        val prefs = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+        TranslationConfigStore.save(prefs, config)
+        prefs.edit().putBoolean("partial", partialView.isChecked).apply()
+        ProjectionHolder.config = config
+        return config
     }
 
     private fun checkPermissionsOnLaunch() {
@@ -115,11 +226,7 @@ class MainActivity : Activity() {
             resultView.text = "다른 앱 위에 표시를 허용한 뒤 다시 눌러 주세요."
             return
         }
-        val prefs = getSharedPreferences("tr_prefs", MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean("partial", partialView.isChecked)
-            .putString("endpoint", endpointView.text.toString().trim())
-            .apply()
+        persistConfig()
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
             as android.media.projection.MediaProjectionManager
         startActivityForResult(manager.createScreenCaptureIntent(), 1001)
@@ -136,7 +243,7 @@ class MainActivity : Activity() {
         // 순서가 반대면 SecurityException으로 죽어 플로팅 버튼이 뜨지 않습니다.
         // 그래서 결과 코드와 데이터를 서비스에 넘기고, 서비스가 startForeground
         // 후 객체를 만듭니다.
-        ProjectionHolder.endpoint = endpointView.text.toString().trim()
+        persistConfig()
         val serviceIntent = Intent(this, CaptureService::class.java).apply {
             putExtra("resultCode", resultCode)
             putExtra("resultData", data)
@@ -150,26 +257,43 @@ class MainActivity : Activity() {
         moveTaskToBack(true)
     }
 
-    /** 설정한 번역 서버가 응답하는지 짧은 문장으로 확인합니다. */
+    /** 현재 선택한 언어·엔진으로 짧은 문장을 번역해 동작을 확인합니다. */
     private fun checkEndpoint() {
-        val endpoint = endpointView.text.toString().trim()
-        getSharedPreferences("tr_prefs", MODE_PRIVATE).edit()
-            .putString("endpoint", endpoint)
-            .putBoolean("partial", partialView.isChecked)
-            .apply()
-        ProjectionHolder.endpoint = endpoint
-        testView.text = "확인 중..."
+        val config = persistConfig()
+        testView.text = "확인 중... (${TranslationEngines.displayName(config.engine)})"
         Thread({
             val started = System.currentTimeMillis()
-            val translated = TranslationClient.translate("你好", endpoint)
+            val sample = LanguageCatalog.sampleText(config.sourceLang)
+            val translated = TranslationClient.translate(sample, config)
             val elapsed = System.currentTimeMillis() - started
             handler.post {
                 testView.text = if (translated == null) {
-                    "번역 서버 응답 없음 (${elapsed}ms). 주소를 확인해 주세요."
+                    "번역 실패 · ${TranslationEngines.displayName(config.engine)} (${elapsed}ms). 설정을 확인해 주세요."
                 } else {
-                    "정상 · 你好 → $translated (${elapsed}ms)"
+                    "정상 · ${TranslationEngines.displayName(config.engine)} · $sample → $translated (${elapsed}ms)"
                 }
             }
         }, "endpoint-check").start()
+    }
+
+    /** 현재 설정(원문 자동이면 중국어·한국어·일본어)에 필요한 로컬 모델을 내려받습니다. */
+    private fun downloadLocalModels() {
+        val config = persistConfig()
+        val codes = LanguageCatalog.requiredDownloadLanguages(config.sourceLang, config.targetLang)
+        if (codes.isEmpty()) {
+            modelView.text = "받을 로컬 모델이 없습니다 (영어는 기본 포함)."
+            return
+        }
+        modelView.text = "로컬 번역 모델 다운로드 중... (${codes.joinToString { LanguageCatalog.displayName(it) }})"
+        Thread({
+            val ok = MlKitLocalTranslator.downloadLanguages(codes, timeoutMs = 45_000L)
+            handler.post {
+                modelView.text = if (ok) {
+                    "로컬 번역 모델 준비 완료 (${codes.joinToString { LanguageCatalog.displayName(it) }})"
+                } else {
+                    "로컬 번역 모델 다운로드 실패 · Google 접속(중국에서는 차단될 수 있음)을 확인하세요. 온라인 번역은 계속 사용할 수 있습니다."
+                }
+            }
+        }, "mlkit-model-download-button").start()
     }
 }

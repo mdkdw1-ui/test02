@@ -9,12 +9,15 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 object ProjectionHolder {
     var projection: MediaProjection? = null
-    var endpoint: String = ""
+
+    @Volatile
+    var config: TranslationConfig = TranslationConfig()
 }
 
 data class TranslatedBlock(
@@ -29,35 +32,52 @@ data class RawLine(val text: String, val rect: Rect)
 /**
  * 기기 안 OCR(ML Kit)과 번역 요청을 묶은 계층.
  *
- * 예전 코드는 캡처할 때마다 `TextRecognition.getClient(...)`를 세 개씩 새로 만들고
- * 세 인식기를 동시에 돌렸습니다. 클라이언트를 만들 때마다 모델 로딩 비용이 붙고,
- * 인식도 3배로 돌아 첫 결과가 늦게 나왔습니다. 여기서는
- *
- * - 인식기 3개(중국어·한국어·라틴)를 프로세스에 하나씩만 만들어 재사용하고,
- * - 중국어 → 한국어 → 라틴 순서로 **하나씩** 시도해 결과가 나오면 바로 멈추고,
+ * - 인식기 4개(중국어·일본어·한국어·라틴)를 프로세스에 하나씩만 만들어 재사용하고,
+ * - 설정한 원문 언어([LanguageCatalog.ocrKind])에 맞는 인식기만 돌립니다.
+ *   '자동'이면 중국어 → 일본어 → 한국어 → 라틴 순서로 하나씩 시도해 결과가 나오면 멈춥니다.
  * - 아주 큰 화면만 [OcrInputPolicy]로 줄여 인식한 뒤 좌표를 원본으로 되돌리고,
  * - 번역은 [TranslationClient]가 캐시·병렬로 처리해 들어오는 대로 알려 줍니다.
  */
 object Translator {
-    private val recognizers: List<TextRecognizer> by lazy {
-        listOf(
-            TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()),
-            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        )
+    private val chineseRecognizer: TextRecognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
+    private val japaneseRecognizer: TextRecognizer by lazy {
+        TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+    }
+    private val koreanRecognizer: TextRecognizer by lazy {
+        TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+    }
+    private val latinRecognizer: TextRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private fun recognizersFor(sourceLang: String): List<TextRecognizer> =
+        when (LanguageCatalog.ocrKind(sourceLang)) {
+            LanguageCatalog.OcrKind.CHINESE -> listOf(chineseRecognizer)
+            LanguageCatalog.OcrKind.JAPANESE -> listOf(japaneseRecognizer)
+            LanguageCatalog.OcrKind.KOREAN -> listOf(koreanRecognizer)
+            LanguageCatalog.OcrKind.LATIN -> listOf(latinRecognizer)
+            LanguageCatalog.OcrKind.AUTO -> listOf(
+                chineseRecognizer, japaneseRecognizer, koreanRecognizer, latinRecognizer
+            )
+        }
 
     /** 서비스가 뜰 때 미리 모델을 올려 첫 캡처의 지연을 줄입니다. */
     fun preload() {
         Thread({
-            recognizers.size
+            listOf(chineseRecognizer, japaneseRecognizer, koreanRecognizer, latinRecognizer).size
             Unit
         }, "ocr-preload").start()
     }
 
     // ---------------------------------------------------------------- OCR
 
-    fun recognizeLines(bitmap: Bitmap, onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit) {
+    fun recognizeLines(
+        bitmap: Bitmap,
+        sourceLang: String,
+        onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit
+    ) {
         val started = SystemClock.elapsedRealtime()
         val plan = OcrInputPolicy.target(bitmap.width, bitmap.height)
         val input = if (plan.isScaled) {
@@ -65,7 +85,8 @@ object Translator {
         } else {
             bitmap
         }
-        tryRecognize(0, InputImage.fromBitmap(input, 0)) { text ->
+        val candidates = recognizersFor(sourceLang)
+        tryRecognize(candidates, 0, InputImage.fromBitmap(input, 0)) { text ->
             if (input !== bitmap) input.recycle()
             val lines = toLines(text)
             val mapped = if (plan.isScaled) {
@@ -87,7 +108,11 @@ object Translator {
         }
     }
 
-    fun recognizeText(bitmap: Bitmap, onDone: (text: String, elapsedMs: Long) -> Unit) {
+    fun recognizeText(
+        bitmap: Bitmap,
+        sourceLang: String,
+        onDone: (text: String, elapsedMs: Long) -> Unit
+    ) {
         val started = SystemClock.elapsedRealtime()
         val plan = OcrInputPolicy.target(bitmap.width, bitmap.height)
         val input = if (plan.isScaled) {
@@ -95,50 +120,59 @@ object Translator {
         } else {
             bitmap
         }
-        tryRecognizeText(0, InputImage.fromBitmap(input, 0)) { text ->
+        val candidates = recognizersFor(sourceLang)
+        tryRecognizeText(candidates, 0, InputImage.fromBitmap(input, 0)) { text ->
             if (input !== bitmap) input.recycle()
             onDone(text, SystemClock.elapsedRealtime() - started)
         }
     }
 
-    private fun tryRecognize(index: Int, image: InputImage, done: (Text?) -> Unit) {
-        val list = recognizers
-        if (index >= list.size) {
+    private fun tryRecognize(
+        candidates: List<TextRecognizer>,
+        index: Int,
+        image: InputImage,
+        done: (Text?) -> Unit
+    ) {
+        if (index >= candidates.size) {
             done(null)
             return
         }
         var settled = false
-        list[index].process(image)
+        candidates[index].process(image)
             .addOnSuccessListener { text ->
                 if (settled) return@addOnSuccessListener
                 settled = true
-                if (toLines(text).isNotEmpty()) done(text) else tryRecognize(index + 1, image, done)
+                if (toLines(text).isNotEmpty()) done(text) else tryRecognize(candidates, index + 1, image, done)
             }
             .addOnFailureListener {
                 if (settled) return@addOnFailureListener
                 settled = true
-                tryRecognize(index + 1, image, done)
+                tryRecognize(candidates, index + 1, image, done)
             }
     }
 
-    private fun tryRecognizeText(index: Int, image: InputImage, done: (String) -> Unit) {
-        val list = recognizers
-        if (index >= list.size) {
+    private fun tryRecognizeText(
+        candidates: List<TextRecognizer>,
+        index: Int,
+        image: InputImage,
+        done: (String) -> Unit
+    ) {
+        if (index >= candidates.size) {
             done("")
             return
         }
         var settled = false
-        list[index].process(image)
+        candidates[index].process(image)
             .addOnSuccessListener { text ->
                 if (settled) return@addOnSuccessListener
                 settled = true
                 val body = text.text.trim()
-                if (body.length >= 2) done(body) else tryRecognizeText(index + 1, image, done)
+                if (body.length >= 2) done(body) else tryRecognizeText(candidates, index + 1, image, done)
             }
             .addOnFailureListener {
                 if (settled) return@addOnFailureListener
                 settled = true
-                tryRecognizeText(index + 1, image, done)
+                tryRecognizeText(candidates, index + 1, image, done)
             }
     }
 
@@ -174,7 +208,7 @@ object Translator {
      */
     fun translateBlocks(
         lines: List<RawLine>,
-        endpoint: String,
+        config: TranslationConfig,
         onUpdate: (blocks: List<TranslatedBlock>, failures: Int) -> Unit,
         onDone: (blocks: List<TranslatedBlock>, failures: Int, elapsedMs: Long) -> Unit
     ) {
@@ -191,7 +225,7 @@ object Translator {
         val pendingTexts = ArrayList<String>(lines.size)
         val pendingIndexes = ArrayList<Int>(lines.size)
         for (index in lines.indices) {
-            val hit = TranslationClient.cached(lines[index].text, endpoint)
+            val hit = TranslationClient.cached(lines[index].text, config)
             if (hit != null) {
                 results[index] = hit
             } else {
@@ -217,7 +251,7 @@ object Translator {
         if (results.any { it != null }) onUpdate(snapshot(), 0)
         remaining = pendingTexts.size
 
-        TranslationClient.dispatch(pendingTexts, endpoint) { indexInPending, translated ->
+        TranslationClient.dispatch(pendingTexts, config) { indexInPending, translated ->
             val blockIndex = pendingIndexes[indexInPending]
             val snapshotNow: List<TranslatedBlock>
             val failuresNow: Int
@@ -238,7 +272,11 @@ object Translator {
     }
 
     /** 전체 화면 글자를 한 번에 번역합니다(조각내어 순서대로). */
-    fun translateText(text: String, endpoint: String, onDone: (translated: String, elapsedMs: Long) -> Unit) {
+    fun translateText(
+        text: String,
+        config: TranslationConfig,
+        onDone: (translated: String, elapsedMs: Long) -> Unit
+    ) {
         val started = SystemClock.elapsedRealtime()
         Thread({
             val chunks = TextChunker.chunk(text)
@@ -250,7 +288,7 @@ object Translator {
                     builder.append(chunk)
                     continue
                 }
-                val translated = TranslationClient.translate(trimmed, endpoint)
+                val translated = TranslationClient.translate(trimmed, config)
                 if (translated == null) {
                     failed++
                     builder.append(chunk)

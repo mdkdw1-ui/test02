@@ -3,6 +3,7 @@ package com.dsa.test02
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -14,8 +15,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -86,6 +89,21 @@ class CaptureService : Service() {
     private var blockMode = false
     @Volatile
     private var capturing = false
+    @Volatile
+    private var exiting = false
+
+    // 원문 위치 번역 상자가 화면에 떠 있는 동안 화면 변화(스크롤·화면 전환)를 감지하기 위한 상태
+    private var blockAnchorGrid: LuminanceGrid? = null
+    private var motionVisible: BooleanArray? = null
+    @Volatile
+    private var motionWatchActive = false
+    private val motionPollRunnable = object : Runnable {
+        override fun run() {
+            if (!motionWatchActive) return
+            pollMotionFrame()
+            if (motionWatchActive) captureHandler.postDelayed(this, MOTION_POLL_MS)
+        }
+    }
 
     // 같은 화면을 다시 번역할 때 OCR·번역을 건너뛰기 위한 지문/결과 캐시
     private var lastFingerprint = 0L
@@ -100,14 +118,32 @@ class CaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            exitService()
+            return START_NOT_STICKY
+        }
+        exiting = false
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel("capture", "화면 캡처", NotificationManager.IMPORTANCE_LOW)
         )
+        val stopIntent = Intent(this, CaptureService::class.java).setAction(ACTION_STOP)
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            "종료",
+            stopPending
+        ).build()
         val notification = Notification.Builder(this, "capture")
             .setContentTitle("화면번역")
             .setContentText("플로팅 버튼으로 번역")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .addAction(stopAction)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -142,15 +178,20 @@ class CaptureService : Service() {
             cachedText = null
         }
 
+        ProjectionHolder.config = TranslationConfigStore.load(
+            getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+        )
         if (floatButton == null) showFloatButton()
         Translator.preload()
         return START_STICKY
     }
 
     private fun onProjectionStopped() {
+        if (exiting) return
         ProjectionHolder.projection = null
         releaseDisplay()
         mainHandler.post {
+            if (exiting) return@post
             floatButton?.visibility = View.VISIBLE
             showStatus("화면 공유가 끝났습니다. 앱에서 다시 허용해 주세요.", autoHideMs = 4_000)
         }
@@ -158,18 +199,43 @@ class CaptureService : Service() {
 
     // ------------------------------------------------------------ overlays
 
-    private fun overlayParams(width: Int, height: Int, extraFlags: Int = 0): WindowManager.LayoutParams {
+    private fun overlayParams(
+        width: Int,
+        height: Int,
+        extraFlags: Int = 0,
+        fullScreen: Boolean = false
+    ): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or extraFlags or
+            (if (fullScreen) WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS else 0)
         return WindowManager.LayoutParams(
             width, height, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or extraFlags,
+            flags,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (fullScreen) {
+                // 오버레이 창의 (0,0)이 상태바·컷아웃 인셋에 밀리지 않고 물리 화면
+                // (0,0)과 같아지게 합니다(overlay-translator의 newLayoutParams와 같은 설정).
+                // 예전에는 이 설정이 없어서 전체 화면 번역 상자가 상태바 높이만큼
+                // 아래로 밀려 원문과 어긋났습니다.
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fitInsetsTypes = 0
+                    fitInsetsSides = 0
+                }
+            }
+        }
     }
 
     private fun removeOverlay(view: View?) {
@@ -247,6 +313,22 @@ class CaptureService : Service() {
             addView(Button(context).apply {
                 text = "번역 상자 지우기"
                 setOnClickListener { removeMenu(); clearBlocks() }
+            })
+            addView(Button(context).apply {
+                text = "언어·엔진 설정"
+                setOnClickListener {
+                    removeMenu()
+                    runCatching {
+                        startActivity(
+                            Intent(this@CaptureService, MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        )
+                    }
+                }
+            })
+            addView(Button(context).apply {
+                text = "종료"
+                setOnClickListener { removeMenu(); exitService() }
             })
             addView(Button(context).apply {
                 text = "닫기"
@@ -382,10 +464,8 @@ class CaptureService : Service() {
     private fun selectRegion() {
         val view = RegionView(this)
         regionView = view
-        val params = overlayParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT
-        )
+        val size = physicalDisplaySize()
+        val params = overlayParams(size.x, size.y, fullScreen = true)
         try {
             windowManager.addView(view, params)
         } catch (_: RuntimeException) {
@@ -412,6 +492,22 @@ class CaptureService : Service() {
             metrics.densityDpi = resources.configuration.densityDpi
         }
         return metrics
+    }
+
+    /**
+     * 상태바·내비게이션바·컷아웃까지 포함한 물리 화면 크기.
+     * overlay-translator의 physicalDisplaySize처럼 WindowMetrics를 먼저 씁니다.
+     */
+    private fun physicalDisplaySize(): Point {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val wm = getSystemService(WindowManager::class.java)
+            val bounds = wm?.maximumWindowMetrics?.bounds
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return Point(bounds.width(), bounds.height())
+            }
+        }
+        val metrics = screenMetrics()
+        return Point(metrics.widthPixels, metrics.heightPixels)
     }
 
     private fun ensureDisplay(): ImageReader? {
@@ -538,10 +634,10 @@ class CaptureService : Service() {
         }
         capturing = true
         if (!force) lastRegion = region
-        val endpoint = ProjectionHolder.endpoint.ifBlank {
-            getSharedPreferences("tr_prefs", MODE_PRIVATE).getString("endpoint", "").orEmpty()
-        }
-        ProjectionHolder.endpoint = endpoint
+        val config = TranslationConfigStore.load(
+            getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+        )
+        ProjectionHolder.config = config
         hideChromeForCapture()
 
         mainHandler.postDelayed({
@@ -553,7 +649,7 @@ class CaptureService : Service() {
                 return@postDelayed
             }
             FrameWaiter(reader, captureHandler, FRAME_TIMEOUT_MS) { image ->
-                handleFrame(image, region, endpoint, blockRequest, force)
+                handleFrame(image, region, config, blockRequest, force)
             }.start()
         }, CHROME_SETTLE_MS)
     }
@@ -561,7 +657,7 @@ class CaptureService : Service() {
     private fun handleFrame(
         image: Image?,
         region: Rect?,
-        endpoint: String,
+        config: TranslationConfig,
         blockRequest: Boolean,
         force: Boolean
     ) {
@@ -599,7 +695,7 @@ class CaptureService : Service() {
         } else {
             bitmap
         }
-        processCapture(scaled, region, endpoint, blockRequest, force)
+        processCapture(scaled, region, config, blockRequest, force)
     }
 
     private fun hideChromeForCapture() {
@@ -618,11 +714,19 @@ class CaptureService : Service() {
     private fun processCapture(
         full: Bitmap,
         requestedRegion: Rect?,
-        endpoint: String,
+        config: TranslationConfig,
         blockRequest: Boolean,
         force: Boolean
     ) {
-        val partialPref = getSharedPreferences("tr_prefs", MODE_PRIVATE).getBoolean("partial", false)
+        stopMotionWatch()
+        if (blockRequest) {
+            // 오버레이를 그리기 전 실제 화면(캡처 프레임)을 기준 표본으로 저장해 둡니다.
+            blockAnchorGrid = ScreenMotionPolicy.sampleBitmap(full)
+        } else {
+            blockAnchorGrid = null
+        }
+        val partialPref = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+            .getBoolean("partial", false)
         val region = requestedRegion ?: if (partialPref) centerRegion(full.width, full.height) else null
 
         val target = if (region == null) {
@@ -659,7 +763,7 @@ class CaptureService : Service() {
 
         if (blockRequest) {
             mainHandler.post { showStatus("인식 중...") }
-            Translator.recognizeLines(target) { lines, ocrMs ->
+            Translator.recognizeLines(target, config.sourceLang) { lines, ocrMs ->
                 target.recycle()
                 if (lines.isEmpty()) {
                     capturing = false
@@ -683,7 +787,7 @@ class CaptureService : Service() {
                 }
                 Translator.translateBlocks(
                     shifted,
-                    endpoint,
+                    config,
                     onUpdate = { blocks, _ ->
                         if (blocks.isNotEmpty()) scheduleBlocks(blocks)
                     },
@@ -697,6 +801,7 @@ class CaptureService : Service() {
                             } else {
                                 showBlocks(blocks)
                                 showStatus(statusText(ocrMs, translateMs, blocks.size, failures), autoHideMs = 2_500)
+                                armMotionWatch()
                             }
                         }
                     }
@@ -704,14 +809,14 @@ class CaptureService : Service() {
             }
         } else {
             mainHandler.post { showStatus("인식 중...") }
-            Translator.recognizeText(target) { text, ocrMs ->
+            Translator.recognizeText(target, config.sourceLang) { text, ocrMs ->
                 target.recycle()
                 if (text.isBlank()) {
                     capturing = false
                     mainHandler.post { showResult("글자를 찾지 못했습니다.") }
                     return@recognizeText
                 }
-                Translator.translateText(text, endpoint) { translated, translateMs ->
+                Translator.translateText(text, config) { translated, translateMs ->
                     cachedText = translated
                     capturing = false
                     mainHandler.post {
@@ -758,6 +863,7 @@ class CaptureService : Service() {
         if (cachedBlockMode && blocks != null && blocks.isNotEmpty()) {
             showBlocks(blocks)
             showStatus("같은 화면 · 캐시에서 표시", autoHideMs = 2_000)
+            armMotionWatch()
         } else if (!cachedBlockMode && text != null) {
             showResult(text, "같은 화면 · 캐시에서 표시")
         } else {
@@ -768,6 +874,7 @@ class CaptureService : Service() {
     // ------------------------------------------------------- block overlay
 
     private fun clearBlocks() {
+        stopMotionWatch()
         pendingBlockRender = null
         removeOverlay(blockOverlay)
         blockOverlay = null
@@ -792,25 +899,82 @@ class CaptureService : Service() {
 
     private fun showBlocks(blocks: List<TranslatedBlock>) {
         val view = blockOverlay ?: createBlockOverlay() ?: return
-        view.setBlocks(blocks)
+        view.setBlocks(blocks, physicalDisplaySize().x)
         hideStatus()
     }
 
     private fun createBlockOverlay(): BlockOverlayView? {
         val created = BlockOverlayView(this)
+        val size = physicalDisplaySize()
         val params = overlayParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
+            size.x,
+            size.y,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            fullScreen = true
+        )
         return try {
             windowManager.addView(created, params)
             blockOverlay = created
             created
         } catch (_: RuntimeException) {
             null
+        }
+    }
+
+    // ------------------------------------------------------- motion hide
+
+    /**
+     * 번역 상자가 다 뜬 뒤 화면 변화 감시를 켭니다.
+     * 이미 살아 있는 MediaProjection ImageReader 프레임을 220ms 간격으로 표본만 읽어
+     * 기준 화면(blockAnchorGrid)과 비교하고, 우리 상자가 덮은 칸은 빼고 봅니다.
+     */
+    private fun armMotionWatch() {
+        stopMotionWatch()
+        if (capturing || exiting) return
+        val anchor = blockAnchorGrid ?: return
+        val view = blockOverlay ?: return
+        val rects = ArrayList<MotionRect>()
+        rects.addAll(view.screenRects())
+        viewScreenRect(statusView)?.let { rects.add(it) }
+        viewScreenRect(floatButton)?.let { rects.add(it) }
+        motionVisible = ScreenMotionPolicy.maskForRects(
+            ScreenMotionPolicy.GRID, anchor.width, anchor.height, rects, MOTION_MASK_PAD_PX
+        )
+        motionWatchActive = true
+        captureHandler.removeCallbacks(motionPollRunnable)
+        captureHandler.postDelayed(motionPollRunnable, MOTION_POLL_MS)
+    }
+
+    private fun stopMotionWatch() {
+        motionWatchActive = false
+        captureHandler.removeCallbacks(motionPollRunnable)
+    }
+
+    private fun viewScreenRect(view: View?): MotionRect? {
+        if (view == null || view.visibility != View.VISIBLE) return null
+        if (view.width <= 0 || view.height <= 0) return null
+        val location = IntArray(2)
+        view.getLocationOnScreen(location)
+        return MotionRect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+    }
+
+    private fun pollMotionFrame() {
+        if (!motionWatchActive || capturing || exiting) return
+        val reader = imageReader ?: return
+        val anchor = blockAnchorGrid ?: return
+        val visible = motionVisible ?: return
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+        val live = runCatching { ScreenMotionPolicy.sampleImage(image) }.getOrNull()
+        image.close()
+        if (live == null) return
+        val changed = ScreenMotionPolicy.changedFraction(anchor, live, visible)
+        if (ScreenMotionPolicy.shouldHide(changed)) {
+            motionWatchActive = false
+            mainHandler.post {
+                if (exiting) return@post
+                clearBlocks()
+                showStatus("화면이 움직여 번역을 숨겼습니다", autoHideMs = 1_800)
+            }
         }
     }
 
@@ -824,17 +988,20 @@ class CaptureService : Service() {
         )
 
         private val items = ArrayList<Item>()
+        private var screenWidthPx = 0
+        private val origin = IntArray(2)
         private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xE8111111.toInt()
         }
 
-        fun setBlocks(blocks: List<TranslatedBlock>) {
+        fun setBlocks(blocks: List<TranslatedBlock>, screenWidth: Int) {
             items.clear()
-            val screenWidth = resources.displayMetrics.widthPixels
+            screenWidthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
+            val widthPx = screenWidthPx
             for (block in blocks) {
                 val rect = block.rect
                 if (rect.width() <= 0 || rect.height() <= 0) continue
-                val available = (screenWidth - rect.left - 4).coerceAtLeast(64)
+                val available = (widthPx - rect.left - 4).coerceAtLeast(64)
                 val boxWidth = min(max(rect.width(), 96), available).toFloat()
                 val plan = BlockTextLayout.plan(
                     textLength = block.translated.length,
@@ -879,8 +1046,24 @@ class CaptureService : Service() {
             invalidate()
         }
 
+        /** 그려진 번역 상자들의 화면 좌표 사각형(화면 변화 감시에서 가릴 칸을 계산할 때 씁니다). */
+        fun screenRects(): List<MotionRect> = items.map { item ->
+            val box = item.box
+            MotionRect(
+                kotlin.math.floor(box.left.toDouble()).toInt(),
+                kotlin.math.floor(box.top.toDouble()).toInt(),
+                kotlin.math.ceil(box.right.toDouble()).toInt(),
+                kotlin.math.ceil(box.bottom.toDouble()).toInt()
+            )
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            // 어떤 기기에서 창 자체가 상태바 인셋만큼 내려가 있더라도, 실제 화면 좌표
+            // (원문 OCR 좌표)와 1:1로 맞도록 창의 화면상 원점을 빼고 그립니다.
+            getLocationOnScreen(origin)
+            canvas.save()
+            canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
             for (item in items) {
                 canvas.drawRoundRect(item.box, 8f, 8f, boxPaint)
                 canvas.save()
@@ -888,6 +1071,7 @@ class CaptureService : Service() {
                 item.layout.draw(canvas)
                 canvas.restore()
             }
+            canvas.restore()
         }
     }
 
@@ -948,8 +1132,37 @@ class CaptureService : Service() {
         }
     }
 
-    override fun onDestroy() {
+    /** 플로팅 버튼·번역 상자·화면 공유를 모두 정리하고 서비스를 완전히 종료합니다. */
+    private fun exitService() {
+        exiting = true
+        stopMotionWatch()
+        mainHandler.removeCallbacksAndMessages(null)
+        hideStatus()
+        removeMenu()
+        listOf(floatButton, regionView, resultView, blockOverlay, statusView).forEach { view ->
+            removeOverlay(view)
+        }
+        floatButton = null
+        menuView = null
+        regionView = null
+        resultView = null
+        blockOverlay = null
+        statusView = null
         capturing = false
+        blockAnchorGrid = null
+        motionVisible = null
+        releaseDisplay()
+        runCatching { ProjectionHolder.projection?.stop() }
+        ProjectionHolder.projection = null
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        exiting = true
+        capturing = false
+        stopMotionWatch()
+        mainHandler.removeCallbacksAndMessages(null)
         releaseDisplay()
         listOf(floatButton, menuView, regionView, resultView, blockOverlay, statusView).forEach { view ->
             removeOverlay(view)
@@ -972,5 +1185,8 @@ class CaptureService : Service() {
         const val CHROME_SETTLE_MS = 80L
         const val FRAME_TIMEOUT_MS = 1_500L
         const val BLOCK_RENDER_INTERVAL_MS = 100L
+        const val ACTION_STOP = "com.dsa.test02.ACTION_STOP"
+        const val MOTION_POLL_MS = 220L
+        const val MOTION_MASK_PAD_PX = 8
     }
 }
