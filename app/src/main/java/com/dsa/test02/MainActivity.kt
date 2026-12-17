@@ -23,8 +23,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
@@ -49,15 +47,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("tr_prefs", MODE_PRIVATE)
         val root = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(32, 32, 32, 32)
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-        val bars = insets.getInsets(
-        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
-        )
-        v.setPadding(32 + bars.left, 32 + bars.top, 32 + bars.right, 32 + bars.bottom)
-        insets
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 32, 32, 32)
         }
         root.addView(TextView(this).apply {
             text = "화면 글자 인식 + 자동 번역\n중국어·한국어·영어 화면을 캡처해 글자를 읽고 한국어로 번역합니다. OCR은 기기 안에서 처리됩니다."
@@ -88,12 +79,14 @@ class MainActivity : Activity() {
         handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
     }
 
-    private var permissionFlowStarted = false
+    // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
+    // 2=화면 공유를 이미 요청함(허용/거부 후 다시 자동으로 묻지 않음)
+    private var permissionStage = 0
 
     private fun checkPermissionsOnLaunch() {
-        if (permissionFlowStarted) return
-        permissionFlowStarted = true
+        if (permissionStage != 0) return
         if (!Settings.canDrawOverlays(this)) {
+            permissionStage = 1
             resultView.text = "다른 앱 위에 표시 권한을 허용해 주세요."
             startActivity(
                 Intent(
@@ -102,6 +95,7 @@ class MainActivity : Activity() {
                 )
             )
         } else if (ProjectionHolder.projection == null) {
+            permissionStage = 2
             resultView.text = "화면 공유를 허용하면 플로팅 버튼이 뜹니다."
             requestCapture()
         }
@@ -109,16 +103,19 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // 권한 화면에서 돌아오면 다음 권한(화면 공유)으로 이어갑니다.
-        if (permissionFlowStarted && Settings.canDrawOverlays(this) &&
+        // 다른 앱 위에 표시 권한 화면에서 돌아온 경우에만 다음 권한(화면 공유)으로
+        // 이어갑니다. 화면 공유를 거부한 뒤 돌아올 때 다시 묻지 않습니다.
+        if (permissionStage == 1 && Settings.canDrawOverlays(this) &&
             ProjectionHolder.projection == null && ::resultView.isInitialized
         ) {
+            permissionStage = 2
             handler.postDelayed({ requestCapture() }, 400)
         }
     }
 
     private fun requestCapture() {
         if (!Settings.canDrawOverlays(this)) {
+            permissionStage = 1
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             resultView.text = "다른 앱 위에 표시를 허용한 뒤 다시 눌러 주세요."
             return
