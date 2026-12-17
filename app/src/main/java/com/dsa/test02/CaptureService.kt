@@ -57,9 +57,13 @@ import kotlin.math.min
  *
  * 화면 처리 원칙(참고: ciddwd/overlay-translator):
  * - 캡처 직전에 우리 오버레이(플로팅 버튼·결과 창·번역 상자)를 모두 숨기고
- *   [CHROME_SETTLE_MS]만 기다린 뒤 프레임을 받습니다. 예전 450ms 고정 대기 대신
+ *   [FrameCapturePolicy.DEFAULT_SETTLE_MS]만 기다린 뒤 프레임을 받습니다. 예전 450ms 고정 대기 대신
  *   "숨긴 뒤 새로 들어온 프레임"을 기다리므로 더 빠르고, 숨기기 전 프레임이
  *   OCR에 섞이지 않습니다.
+ * - v1.25: 프레임 대기·재시도 순서는 [FrameCapturePolicy] 가 정합니다. 큐 비우기는
+ *   가리기 **직전** 한 번뿐이고, 가린 뒤 정지 화면이라 프레임이 오지 않으면 강제
+ *   리프레시로 한 장을 만들어 최대 3번까지 시도합니다(예전에는 들어온 한 장을 버리고
+ *   "캡처에 실패했습니다."로 끝났습니다).
  * - 번역 상자는 창을 블록마다 띄우지 않고 전체 화면 뷰 하나에 그립니다. 숨기고
  *   보이는 데 드는 비용이 한 번이고, [WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE]
  *   이라 아래 앱을 그대로 조작할 수 있습니다.
@@ -76,6 +80,12 @@ class CaptureService : Service() {
     private var resultView: ScrollView? = null
     private var blockOverlay: BlockOverlayView? = null
     private var statusView: TextView? = null
+
+    /**
+     * v1.25: 정지 화면에서 SurfaceFlinger 에 새 프레임을 한 장 만들게 하는 1×1 투명 창.
+     * 붙였다 떼는 것만으로 합성이 한 번 일어납니다.
+     */
+    private var refreshView: View? = null
 
     // v1.24: 마지막 성공 번역 기억(방금 번역 다시 보기), 움직임 숨김 판단, 버블 제스처
     private val recall = TranslationRecall()
@@ -923,6 +933,8 @@ class CaptureService : Service() {
     }
 
     private fun releaseDisplay() {
+        // 강제 리프레시용 창이 남아 있으면 디스플레이를 놓을 때 같이 정리합니다.
+        releaseScreenRefresh()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
@@ -934,48 +946,142 @@ class CaptureService : Service() {
     }
 
     /**
-     * 숨긴 뒤 새로 들어온 프레임 한 장을 기다립니다.
-     * 밀려 있던(숨기기 전) 프레임은 버리고, [timeoutMs]까지 오지 않으면 포기합니다.
+     * 가린 뒤 도착한 프레임 한 장을 기다립니다 (v1.25).
+     *
+     * 예전에는 대기를 시작하면서 큐를 비워(drain) 정지 화면의 단 한 장을 버렸습니다.
+     * 지금은 비우지 않고 이미 도착해 있는 최신 프레임을 바로 쓰고, 없으면
+     * [requestScreenRefresh] 로 한 장을 강제로 만들어 [FrameCapturePolicy.attemptCount] 번까지
+     * 다시 기다립니다. 순서·횟수·제한 시간은 모두 [FrameCapturePolicy] 가 정합니다.
      */
-    private class FrameWaiter(
+    private inner class FrameWaiter(
         private val reader: ImageReader,
-        private val handler: Handler,
-        private val timeoutMs: Long,
+        private val freshReader: Boolean,
+        private val hiddenAtNanos: Long,
         private val onFrame: (Image?) -> Unit
-    ) : Runnable {
+    ) {
+        private val policy = FrameCapturePolicy()
         private val finished = AtomicBoolean(false)
 
+        private val onImageAvailable =
+            ImageReader.OnImageAvailableListener { grab() }
+
+        private val onTimeout = Runnable {
+            if (finished.get()) return@Runnable
+            when (policy.onTimeout()) {
+                FrameCapturePolicy.Action.REFRESH_AND_RETRY -> waitAgain(refresh = true)
+                FrameCapturePolicy.Action.RETRY_LATER -> waitAgain(refresh = false)
+                else -> finish(null)
+            }
+        }
+
         fun start() {
-            handler.post {
-                drain()
-                reader.setOnImageAvailableListener({ finish(acquire()) }, handler)
-                handler.postDelayed(this, timeoutMs)
-                val immediate = acquire()
-                if (immediate != null) finish(immediate)
+            captureHandler.post {
+                if (finished.get()) return@post
+                runCatching { reader.setOnImageAvailableListener(onImageAvailable, captureHandler) }
+                grab()
             }
         }
 
-        override fun run() {
-            finish(acquire())
-        }
-
-        private fun drain() {
-            while (true) {
-                val old = acquire() ?: break
-                old.close()
+        /** 한 장 꺼내 봅니다. 쓸 수 있는 프레임이면 바로 끝내고, 아니면 다시 기다립니다. */
+        private fun grab() {
+            if (finished.get()) return
+            val attempt = runCatching { reader.acquireLatestImage() }
+            if (attempt.isFailure) {
+                // maxImages 초과·닫힌 버퍼 등: 짧게 쉬었다 한 번 더 잡습니다.
+                when (policy.onAcquireError()) {
+                    FrameCapturePolicy.Action.RETRY_LATER -> captureHandler.postDelayed(
+                        { grab() }, policy.acquireRetryDelayMs()
+                    )
+                    FrameCapturePolicy.Action.REFRESH_AND_RETRY -> waitAgain(refresh = true)
+                    else -> finish(null)
+                }
+                return
+            }
+            val image = attempt.getOrNull()
+            if (image == null) {
+                waitAgain(refresh = false)
+                return
+            }
+            policy.onAcquireSuccess()
+            when (policy.onFrame(image.timestamp, hiddenAtNanos)) {
+                FrameCapturePolicy.Action.USE_FRAME -> finish(image)
+                FrameCapturePolicy.Action.REFRESH_AND_RETRY -> {
+                    image.close()
+                    waitAgain(refresh = true)
+                }
+                FrameCapturePolicy.Action.RETRY_LATER -> {
+                    image.close()
+                    captureHandler.postDelayed({ grab() }, policy.acquireRetryDelayMs())
+                }
+                FrameCapturePolicy.Action.GIVE_UP -> {
+                    image.close()
+                    finish(null)
+                }
             }
         }
 
-        private fun acquire(): Image? = runCatching { reader.acquireLatestImage() }.getOrNull()
+        /** 다음 대기를 겁니다. [refresh] 면 그 사이 강제로 한 프레임을 만들게 합니다. */
+        private fun waitAgain(refresh: Boolean) {
+            if (finished.get()) return
+            captureHandler.removeCallbacks(onTimeout)
+            if (refresh) requestScreenRefresh()
+            policy.onWaitStarted()
+            captureHandler.postDelayed(onTimeout, policy.timeoutMs(freshReader))
+        }
 
         private fun finish(image: Image?) {
             if (!finished.compareAndSet(false, true)) {
                 image?.close()
                 return
             }
-            handler.removeCallbacks(this)
-            reader.setOnImageAvailableListener(null, null)
+            captureHandler.removeCallbacks(onTimeout)
+            runCatching { reader.setOnImageAvailableListener(null, null) }
+            releaseScreenRefresh()
             onFrame(image)
+        }
+    }
+
+    /**
+     * 가리기 직전, 큐에 남은(우리 오버레이가 찍힌) 옛 프레임을 버립니다.
+     * v1.25 부터는 이 한 번만 비웁니다 — 가린 뒤에 비우면 정지 화면의 유일한 새 프레임을 잃습니다.
+     */
+    private fun drainReader() {
+        val reader = imageReader ?: return
+        while (true) {
+            val old = runCatching { reader.acquireLatestImage() }.getOrNull() ?: break
+            runCatching { old.close() }
+        }
+    }
+
+    /**
+     * 정지 화면에서 합성기가 새 프레임을 보내지 않을 때, 1×1 투명 창을 붙여 한 프레임을 만듭니다.
+     * 창을 붙이는 일은 메인 스레드에서만 되므로 넘겨서 실행합니다.
+     */
+    private fun requestScreenRefresh() {
+        mainHandler.post {
+            if (exiting || !::windowManager.isInitialized) return@post
+            releaseScreenRefresh()
+            val view = View(this)
+            val params = overlayParams(1, 1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                alpha = 0.01f
+            }
+            runCatching { windowManager.addView(view, params) }.onSuccess { refreshView = view }
+        }
+    }
+
+    /** 강제 리프레시용 창을 뗍니다(어느 스레드에서 불러도 됩니다). */
+    private fun releaseScreenRefresh() {
+        val view = refreshView ?: return
+        refreshView = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (::windowManager.isInitialized) runCatching { windowManager.removeView(view) }
+        } else {
+            mainHandler.post {
+                if (::windowManager.isInitialized) runCatching { windowManager.removeView(view) }
+            }
         }
     }
 
@@ -988,6 +1094,8 @@ class CaptureService : Service() {
         val rowPadding = rowStride - pixelStride * width
         val paddedWidth = width + rowPadding / pixelStride
         val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+        // 버퍼 위치가 앞서 실패한 변환 때문에 밀려 있을 수 있어 되감고 복사합니다.
+        runCatching { plane.buffer.rewind() }
         raw.copyPixelsFromBuffer(plane.buffer)
         if (rowPadding == 0) return raw
         val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
@@ -1012,24 +1120,36 @@ class CaptureService : Service() {
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         )
         ProjectionHolder.config = config
-        hideChromeForCapture()
-
-        mainHandler.postDelayed({
-            val reader = ensureDisplay()
-            if (reader == null) {
-                capturing = false
-                restoreChromeAfterCapture()
-                if (ProjectionHolder.projection == null) {
-                    requestProjectionFromUser()
-                } else {
-                    showResult("화면 캡처를 시작하지 못했습니다. 다시 시도해 주세요.")
-                }
-                return@postDelayed
+        // v1.25: 움직임 감시가 같은 ImageReader 를 동시에 잡으면 acquire 가 부딪힙니다
+        // (maxImages 초과·엉뚱한 프레임 소비). 캡처 전에 반드시 멈춥니다.
+        stopMotionWatch()
+        // v1.25: 큐 비우기(→ 가리기) 순서를 지키려고 캡처 스레드에서 비운 뒤 메인에서 가립니다.
+        captureHandler.post {
+            drainReader()
+            mainHandler.post {
+                if (!capturing) return@post
+                // 가린 시각을 기억해 두었다가, 그보다 먼저 만들어진 프레임(오버레이가 찍힌 것)은 버립니다.
+                val hiddenAtNanos = System.nanoTime()
+                hideChromeForCapture()
+                mainHandler.postDelayed({
+                    val hadReader = imageReader != null
+                    val reader = ensureDisplay()
+                    if (reader == null) {
+                        capturing = false
+                        restoreChromeAfterCapture()
+                        if (ProjectionHolder.projection == null) {
+                            requestProjectionFromUser()
+                        } else {
+                            showResult("화면 캡처를 시작하지 못했습니다. 다시 시도해 주세요.")
+                        }
+                        return@postDelayed
+                    }
+                    FrameWaiter(reader, freshReader = !hadReader, hiddenAtNanos = hiddenAtNanos) { image ->
+                        handleFrame(image, region, config, blockRequest, force)
+                    }.start()
+                }, FrameCapturePolicy.DEFAULT_SETTLE_MS)
             }
-            FrameWaiter(reader, captureHandler, FRAME_TIMEOUT_MS) { image ->
-                handleFrame(image, region, config, blockRequest, force)
-            }.start()
-        }, CHROME_SETTLE_MS)
+        }
     }
 
     private fun handleFrame(
@@ -1043,18 +1163,29 @@ class CaptureService : Service() {
             capturing = false
             mainHandler.post {
                 restoreChromeAfterCapture()
-                showResult("캡처에 실패했습니다.")
+                // v1.25: 여러 번 시도해도 프레임을 못 얻었을 때 바로 에러로 끝내지 않고,
+                // 기억해 둔 직전 번역이라도 보여 줍니다(왜 그런지도 함께 알립니다).
+                if (recall.isAvailable) {
+                    showStatus("화면을 읽지 못해 방금 번역을 다시 표시합니다", autoHideMs = 2_600)
+                    showLastTranslation()
+                } else {
+                    showResult("캡처에 실패했습니다. 화면을 살짝 건드린 뒤 다시 시도해 주세요.")
+                }
             }
             return
         }
-        val bitmap = runCatching { imageToBitmap(image) }.getOrNull()
+        var bitmap = runCatching { imageToBitmap(image) }.getOrNull()
+        if (bitmap == null) {
+            // 버퍼를 되감아 한 번 더 시도합니다(일시적인 변환 실패 대비).
+            bitmap = runCatching { imageToBitmap(image) }.getOrNull()
+        }
         val frameWidth = image.width
         val frameHeight = image.height
-        image.close()
+        runCatching { image.close() }
         mainHandler.post { restoreChromeAfterCapture() }
         if (bitmap == null) {
             capturing = false
-            mainHandler.post { showResult("캡처에 실패했습니다.") }
+            mainHandler.post { showResult("캡처에 실패했습니다. 화면을 살짝 건드린 뒤 다시 시도해 주세요.") }
             return
         }
         // 버퍼가 화면과 다른 크기로 남아 있으면(회전 직후) 화면 크기로 맞춥니다.
@@ -1083,6 +1214,8 @@ class CaptureService : Service() {
         clearBlocks()
         hideStatus()
         removeMenu()
+        // 강제 리프레시용 창이 남아 있으면 같이 정리합니다(캡처 프레임에 섞이지 않게).
+        releaseScreenRefresh()
     }
 
     private fun restoreChromeAfterCapture() {
@@ -1718,6 +1851,7 @@ class CaptureService : Service() {
         capturing = false
         blockAnchorGrid = null
         motionVisible = null
+        releaseScreenRefresh()
         releaseDisplay()
         runCatching { ProjectionHolder.projection?.stop() }
         ProjectionHolder.projection = null
@@ -1735,6 +1869,7 @@ class CaptureService : Service() {
         bubbleTaps.cancel()
         mainHandler.removeCallbacks(bubbleTapRunnable)
         mainHandler.removeCallbacksAndMessages(null)
+        releaseScreenRefresh()
         releaseDisplay()
         listOf(floatButton, menuView, regionView, resultView, blockOverlay, statusView).forEach { view ->
             removeOverlay(view)
@@ -1760,9 +1895,7 @@ class CaptureService : Service() {
         /** 화면 공유 권한 없이 서비스만 다시 깨워 플로팅 버튼·설정을 반영할 때 쓰는 액션. */
         const val ACTION_REFRESH = "com.dsa.test02.ACTION_REFRESH"
 
-        /** 오버레이를 숨긴 뒤 합성기가 새 프레임을 만들 시간(overlay-translator 기준 80ms). */
-        private const val CHROME_SETTLE_MS = 80L
-        private const val FRAME_TIMEOUT_MS = 1_500L
+        /** 오버레이를 숨긴 뒤 합성기가 새 프레임을 만들 시간 — [FrameCapturePolicy] 와 같은 값. */
         private const val BLOCK_RENDER_INTERVAL_MS = 100L
         private const val ACTION_STOP = "com.dsa.test02.ACTION_STOP"
 

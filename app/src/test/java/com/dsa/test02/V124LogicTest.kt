@@ -23,10 +23,10 @@ class V124LogicTest {
     // ------------------------------------------------------------ 버전
 
     @Test
-    fun versionIs124() {
-        assertEquals(124, AppBrand.VERSION_CODE)
-        assertEquals("1.24", AppBrand.VERSION_NAME)
+    fun versionIsAtLeast124() {
+        assertTrue(AppBrand.VERSION_CODE >= 124)
         assertTrue(AppBrand.VERSION_CODE > 123)
+        assertEquals(AppBrand.VERSION_NAME, "1." + (AppBrand.VERSION_CODE - 100))
     }
 
     @Test
@@ -36,8 +36,8 @@ class V124LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("124", code)
-        assertEquals("1.24", name)
+        assertEquals(AppBrand.VERSION_CODE.toString(), code)
+        assertEquals(AppBrand.VERSION_NAME, name)
         assertEquals(AppBrand.VERSION_CODE, code!!.toInt())
         assertEquals(AppBrand.VERSION_NAME, name)
     }
