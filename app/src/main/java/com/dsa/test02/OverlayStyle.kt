@@ -13,8 +13,8 @@ import kotlin.math.pow
  * 불투명도·명암비 같은 가독성 조건을 검증합니다.
  */
 object BlockOverlayStyle {
-    /** 카드 배경: 다크 네이비(#11 18 27), 알파 0xF4(96%). */
-    val BACKGROUND: Int = 0xF4111827.toInt()
+    /** 카드 배경: 다크 네이비(#11 18 27), 알파 0xF7(97%) — v1.26에서 한 단계 더 덮습니다. */
+    val BACKGROUND: Int = 0xF7111827.toInt()
 
     /** 얇은 스카이블루 테두리(알파 0x80 = 50%). */
     val BORDER: Int = 0x8060A5FA.toInt()
@@ -35,28 +35,28 @@ object BlockOverlayStyle {
     const val SHADOW_LAYERS = 3
 
     /** 그림자 세로 오프셋(dp). */
-    const val SHADOW_OFFSET_DP = 1.6f
+    const val SHADOW_OFFSET_DP = 1.8f
 
     /** 그림자 한 겹이 바깥으로 퍼지는 폭(dp). */
     const val SHADOW_SPREAD_DP = 1.4f
 
     /** 글자 좌우 최소 여백(dp). */
-    const val MIN_PAD_X_DP = 6f
+    const val MIN_PAD_X_DP = 7f
 
     /** 글자 위아래 최소 여백(dp). */
-    const val MIN_PAD_Y_DP = 3f
+    const val MIN_PAD_Y_DP = 3.5f
 
     /** 줄 사이에 더하는 여백(dp). */
     const val LINE_SPACING_EXTRA_DP = 1.5f
 
-    /** 줄 간격 배수(원문 상자 높이 계산과 같은 값을 씁니다). */
-    const val LINE_SPACING_MULT = 1.18f
+    /** 줄 간격 배수(원문 상자 높이 계산과 같은 값을 씁니다). v1.26에서 숨 쉬는 정도를 조금 늘렸습니다. */
+    const val LINE_SPACING_MULT = 1.2f
 
-    /** smallest readable 글자 크기(dp). 원문 줄이 아주 낮아도 이 아래로 줄이지 않습니다. */
-    const val MIN_FONT_DP = 10f
+    /** 가장 작은 읽기 좋은 글자 크기(dp). v1.26: 10 → 10.5. */
+    const val MIN_FONT_DP = 10.5f
 
     /** 번역 카드의 최소 폭(dp). 짧은 낱말도 답답해 보이지 않게 합니다. */
-    const val MIN_BOX_WIDTH_DP = 56f
+    const val MIN_BOX_WIDTH_DP = 60f
 
     fun alphaOf(color: Int): Int = (color ushr 24) and 0xFF
 

@@ -14,8 +14,8 @@ defaultConfig {
 applicationId = "com.dsa.test02"
 minSdk = 26
 targetSdk = 34
-versionCode = 125
-versionName = "1.25"
+versionCode = 126
+versionName = "1.26"
 }
 signingConfigs {
 if (hasKeystore) {
@@ -40,6 +40,8 @@ sourceCompatibility = JavaVersion.VERSION_17
 targetCompatibility = JavaVersion.VERSION_17
 }
 kotlinOptions { jvmTarget = "17" }
+// 단위 테스트에서 android.graphics.Rect 같은 프레임워크 객체를 값만 담는 용도로 만들 수 있게 합니다.
+testOptions { unitTests.isReturnDefaultValues = true }
 }
 // unit 테스트(순수 코틀린 로직)를 APK 빌드에 묶어 CI에서도 항상 돌게 합니다.
 tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {

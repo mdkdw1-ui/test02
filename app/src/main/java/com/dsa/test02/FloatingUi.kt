@@ -23,15 +23,15 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.25"
-    const val VERSION_CODE = 125
+    const val VERSION_NAME = "1.26"
+    const val VERSION_CODE = 126
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
     const val HEADER_TITLE = NAME
     const val HEADER_SUBTITLE = "화면 글자 인식 + 자동 번역"
 
-    /** 메인 화면 제목: `My 화면번역 v1.25` */
+    /** 메인 화면 제목: `My 화면번역 v1.26` */
     fun titleWithVersion(): String = "$NAME v$VERSION_NAME"
 }
 
@@ -46,7 +46,7 @@ object FloatingUiSpec {
     const val BUBBLE_EDGE_SNAP_DP = 16
     const val BUBBLE_DRAG_SLOP_DP = 8
 
-    const val MENU_WIDTH_DP = 198
+    const val MENU_WIDTH_DP = 210
     const val MENU_CORNER_DP = 22
     const val MENU_ROW_HEIGHT_DP = 44
     const val MENU_GAP_DP = 10
@@ -151,6 +151,46 @@ object FloatingUiSpec {
         BubbleState.WORKING -> "번역 중"
         BubbleState.IDLE -> "대기"
     }
+}
+
+/**
+ * v1.26: 플로팅 메뉴의 시각 규칙.
+ *
+ * 메뉴를 한 줄씩 늘리는 대신 머리글에 **엔진·언어 요약**을 넣고, 고정처럼 자주 쓰는
+ * 두 가지는 알약 칩 둘로 묶어 세로 길이를 줄였습니다. 단위 테스트가 글자 크기·대비·
+ * 줄 높이 하한을 검사합니다.
+ */
+object MenuStyle {
+    const val HEADER_TITLE_SP = 13.5f
+    const val HEADER_SUB_SP = 10.5f
+    const val ROW_LABEL_SP = 13.5f
+    const val CHIP_SP = 11f
+
+    /** 메뉴 줄 높이 하한(dp) — 손가락으로 누르기 편한 크기. */
+    const val MIN_ROW_HEIGHT_DP = 40
+
+    /** 구분선 색(아주 옅은 흰색). */
+    const val DIVIDER: Int = 0x1AFFFFFF
+
+    /** 강조(종료) 줄 배경. */
+    const val DANGER_BG: Int = 0x14FF6B6B
+    const val DANGER_STROKE: Int = 0x33FF6B6B
+
+    /** 기본 줄 배경. */
+    const val ROW_BG: Int = 0x00000000
+    const val ROW_STROKE: Int = 0x2EFFFFFF
+
+    /** 켜짐 칩 배경. */
+    const val CHIP_ON_BG: Int = 0x2E2CB2F8
+    const val CHIP_OFF_BG: Int = 0x1FFFFFFF
+
+    /** 흐리게 표시한 색(알파 0x66). */
+    fun dim(color: Int): Int = (color and 0x00FFFFFF) or 0x66000000
+
+    /** 메뉴 머리글 둘째 줄: `Edge 무료 · 자동 감지 → 한국어`. */
+    fun summary(engine: String, sourceLang: String, targetLang: String): String =
+        SettingsStatus.engineShortLabel(engine) + " · " +
+            SettingsStatus.languageLabel(sourceLang, targetLang)
 }
 
 /**
@@ -371,7 +411,7 @@ class TranslateBubbleView(context: Context) : View(context) {
 
 // -------------------------------------------------------------- menu icons
 
-enum class MenuIconKind { FULL, AREA, TEXT, CLEAR, RECALL, PIN, SETTINGS, POWER, CLOSE }
+enum class MenuIconKind { FULL, AREA, TEXT, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE }
 
 /** 메뉴 줄 앞에 놓는 작은 선 아이콘(이모지·기본 버튼 대신 직접 그립니다). */
 class MenuIconView(context: Context) : View(context) {
@@ -448,8 +488,28 @@ class MenuIconView(context: Context) : View(context) {
                 canvas.drawLine(cx, cy, cx, cy - s * 0.16f, stroke)
                 canvas.drawLine(cx, cy, cx + s * 0.13f, cy, stroke)
             }
+            MenuIconKind.HISTORY -> {
+                // 점 세 개 + 가로줄: 최근 번역 기록
+                for (i in 0 until 3) {
+                    val y = cy - s * 0.26f + i * s * 0.26f
+                    canvas.drawCircle(cx - s * 0.30f, y, s * 0.055f, fill)
+                    canvas.drawLine(cx - s * 0.15f, y, cx + s * 0.32f, y, stroke)
+                }
+            }
+            MenuIconKind.COPY -> {
+                // 겹친 종이 두 장: 복사
+                val w = s * 0.34f
+                val h = s * 0.40f
+                canvas.drawRoundRect(
+                    RectF(cx - w * 0.95f, cy - h * 0.78f, cx + w * 0.35f, cy + h * 0.55f),
+                    s * 0.07f, s * 0.07f, stroke
+                )
+                canvas.drawRoundRect(
+                    RectF(cx - w * 0.35f, cy - h * 0.45f, cx + w * 0.95f, cy + h * 0.88f),
+                    s * 0.07f, s * 0.07f, stroke
+                )
+            }
             MenuIconKind.PIN -> {
-                // 머리핀: 번역 고정
                 canvas.save()
                 canvas.rotate(35f, cx, cy)
                 canvas.drawRoundRect(

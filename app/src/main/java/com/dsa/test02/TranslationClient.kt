@@ -101,6 +101,27 @@ object TranslationClient {
         cache.clear()
     }
 
+    // ------------------------------------------------------------ 캐시 저장/복원 (v1.26)
+
+    /** 앱을 껐다 켜도 재사용할 수 있게 캐시를 문자열로 내보냅니다. */
+    fun cacheSnapshot(): String = CacheSnapshot.encode(cache.snapshot())
+
+    /** 저장해 둔 캐시를 채웁니다(한 번만). */
+    fun restoreCache(raw: String?) {
+        if (restored) return
+        restored = true
+        val entries = CacheSnapshot.decode(raw)
+        if (entries.isNotEmpty()) cache.restore(entries)
+    }
+
+    /** 지금 캐시에 있는 문장 수. */
+    fun cacheSize(): Int = cache.size()
+
+    /** 캐시 적중률(0~1) — 설정 화면 표시용. */
+    fun cacheHitRate(): Float = cache.hitRate()
+
+    private var restored = false
+
     private fun supportsBatchDispatch(engine: String): Boolean =
         when (TranslationEngines.normalize(engine)) {
             TranslationEngines.AUTO, TranslationEngines.EDGE, TranslationEngines.AI -> true

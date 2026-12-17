@@ -3,16 +3,19 @@ package com.dsa.test02
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -21,10 +24,16 @@ import android.widget.Spinner
 import android.widget.TextView
 
 /**
- * 설정·권한 화면.
+ * 설정·권한 화면 (v1.26 카드형).
  *
- * 실제 캡처와 번역은 [CaptureService]가 맡고, 여기서는 다른 앱 위에 표시 권한과
- * 화면 공유 허용을 받아 서비스를 띄우는 일, 그리고 언어·번역 엔진 설정을 다룹니다.
+ * v1.25까지는 라벨과 입력칸이 세로로 늘어선 목록이라, 지금 어떤 엔진·언어로 번역하는지,
+ * 화면 공유가 살아 있는지 한눈에 보이지 않았습니다. v1.26은
+ * - 맨 위에 **상태 배너 카드**(엔진 · 언어 · 화면 공유 상태 + 지금 눌러야 할 버튼),
+ * - 그 아래를 **언어 / 번역 엔진 / AI 번역 / 고급 / 도구** 카드로 나눠
+ * 같은 여백·같은 제목 규칙으로 정리했습니다.
+ *
+ * 실제 캡처와 번역은 [CaptureService]가 맡고, 여기서는 권한을 받아 서비스를 띄우는 일과
+ * 설정 저장만 합니다.
  */
 class MainActivity : Activity() {
     private lateinit var resultView: TextView
@@ -41,6 +50,16 @@ class MainActivity : Activity() {
     private lateinit var sourceSpinner: Spinner
     private lateinit var targetSpinner: Spinner
     private lateinit var engineSpinner: Spinner
+
+    // 상태 배너(히어로 카드)에서 갱신하는 뷰들
+    private lateinit var heroEngineView: TextView
+    private lateinit var heroLangView: TextView
+    private lateinit var heroCaptureView: TextView
+    private lateinit var heroDetailView: TextView
+    private lateinit var heroActionView: TextView
+    private lateinit var heroDotView: View
+    private lateinit var heroCacheView: TextView
+
     private val handler = Handler(Looper.getMainLooper())
 
     // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
@@ -58,86 +77,92 @@ class MainActivity : Activity() {
         lastAiProvider = AiTranslation.normalizeProvider(config.aiProvider)
         pendingCaptureRequest =
             intent?.getBooleanExtra(EXTRA_REQUEST_CAPTURE, false) == true
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
-        }
-        content.addView(TextView(this).apply {
-            text = AppBrand.titleWithVersion()
-            textSize = 21f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(0xFF1B1F2A.toInt())
-        })
-        content.addView(TextView(this).apply {
-            text = AppBrand.HEADER_SUBTITLE + "\n" +
-                "화면을 캡처해 글자를 읽고 선택한 언어로 번역합니다. OCR은 기기 안에서 처리되고, " +
-                "번역은 로컬(ML Kit) 우선, 모델이 없으면 Microsoft Edge 무료 번역(키·결제 없음, " +
-                "중국에서도 동작) → MyMemory 순서로 동작합니다."
-            textSize = 14f
-            setTextColor(0xFF4A5160.toInt())
-            setPadding(0, 4, 0, 8)
-        })
 
-        content.addView(sectionLabel("화면 원문 언어 (OCR)"))
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()),
+                dpInt(28f)
+            )
+            setBackgroundColor(SettingsLayoutSpec.SCREEN_BG)
+        }
+
+        // ------------------------------------------------------------ 히어로
+        page.addView(buildHero(config))
+
+        // ------------------------------------------------------------ 언어
+        val langCard = addCard(
+            page,
+            "언어",
+            "화면 원문 언어는 OCR 인식기 선택에, 번역 언어는 결과 언어에 쓰입니다."
+        )
+        langCard.addView(fieldLabel("화면 원문 언어 (OCR)"))
         sourceSpinner = buildSpinner(
             LanguageCatalog.sourceCodes,
             { LanguageCatalog.displayName(it) },
             LanguageCatalog.sourceCodes.indexOf(config.sourceLang)
         )
-        content.addView(sourceSpinner)
-
-        content.addView(sectionLabel("번역할 언어"))
+        sourceSpinner.onItemSelectedListener = persistOnSelect()
+        langCard.addView(sourceSpinner)
+        langCard.addView(fieldLabel("번역할 언어"))
         targetSpinner = buildSpinner(
             LanguageCatalog.targetCodes,
             { LanguageCatalog.displayName(it) },
             LanguageCatalog.targetCodes.indexOf(config.targetLang)
         )
-        content.addView(targetSpinner)
+        targetSpinner.onItemSelectedListener = persistOnSelect()
+        langCard.addView(targetSpinner)
 
-        content.addView(sectionLabel("번역 엔진"))
+        // ------------------------------------------------------------ 엔진
+        val engineCard = addCard(
+            page,
+            "번역 엔진",
+            "자동은 로컬 → Edge 무료 → MyMemory 순서로 시도합니다. 키·결제는 필요 없습니다."
+        )
         engineSpinner = buildSpinner(
             TranslationEngines.all,
             { TranslationEngines.displayName(it) },
             TranslationEngines.all.indexOf(config.engine)
         )
-        content.addView(engineSpinner)
+        engineSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                persistConfig()
+                refreshStatus()
+            }
 
-        content.addView(sectionLabel("사용자 번역 서버 주소 (비우면 기본 서버)"))
-        endpointView = EditText(this).apply {
-            hint = "https://... (MyMemory 형식 q, langpair)"
-            setText(config.endpoint)
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-        content.addView(endpointView)
+        engineCard.addView(engineSpinner)
+        val engineNote = TextView(this).apply {
+            text = "Edge 무료는 중국 망에서도 접속되며 여러 줄을 한 요청으로 묶어 번역합니다."
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(6f), 0, 0)
+        }
+        engineCard.addView(engineNote)
 
-        content.addView(sectionLabel("바이두 번역 APPID / 키 (바이두 엔진일 때)"))
-        baiduAppIdView = EditText(this).apply {
-            hint = "APPID"
-            setText(config.baiduAppId)
-        }
-        content.addView(baiduAppIdView)
-        baiduKeyView = EditText(this).apply {
-            hint = "키(secretKey)"
-            setText(config.baiduKey)
-        }
-        content.addView(baiduKeyView)
-
-        content.addView(sectionLabel("AI 번역 (선택 · 무료 키만 넣으면 사용, 비우면 무료 엔진)"))
+        // ------------------------------------------------------------ AI
+        val aiCard = addCard(
+            page,
+            "AI 번역 (선택)",
+            "무료 티어 키만 넣으면 사용합니다. 키가 비어 있으면 무료 엔진으로 넘어갑니다."
+        )
         aiProviderSpinner = buildSpinner(
             AiProviders.all,
             { AiTranslation.displayName(it) },
             AiProviders.all.indexOf(AiTranslation.normalizeProvider(config.aiProvider))
         )
-        content.addView(aiProviderSpinner)
-        aiEndpointView = EditText(this).apply {
-            hint = "주소 (제공자를 고르면 기본값 자동 입력)"
-            setText(config.aiEndpoint)
+        aiCard.addView(aiProviderSpinner)
+        aiEndpointView = textField("주소 (제공자를 고르면 기본값 자동 입력)", config.aiEndpoint)
+        aiCard.addView(aiEndpointView)
+        aiModelView = textField("모델 (제공자를 고르면 기본값 자동 입력)", config.aiModel)
+        aiCard.addView(aiModelView)
+        aiKeyView = textField("API 키 (없으면 Edge 무료 번역 사용)", config.aiKey).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        content.addView(aiEndpointView)
-        aiModelView = EditText(this).apply {
-            hint = "모델 (제공자를 고르면 기본값 자동 입력)"
-            setText(config.aiModel)
-        }
-        content.addView(aiModelView)
+        aiCard.addView(aiKeyView)
         aiProviderSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 val selected = AiProviders.all.getOrElse(position) { AiTranslation.PROVIDER_OPENAI }
@@ -157,73 +182,342 @@ class MainActivity : Activity() {
                     engineSpinner.setSelection(aiIndex)
                 }
                 persistConfig()
-                resultView.text = "${AiTranslation.displayName(selected)} 프리셋을 적용했습니다." +
-                    " 주소·모델을 자동으로 채웠습니다(직접 고친 값은 유지)."
+                refreshStatus()
+                resultView.text = "${AiTranslation.displayName(selected)} 프리셋을 적용했습니다. " +
+                    "주소·모델을 자동으로 채웠습니다(직접 고친 값은 유지)."
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-        aiKeyView = EditText(this).apply {
-            hint = "API 키 (없으면 여기서 무시하고 Edge 무료 번역 사용)"
-            setText(config.aiKey)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        content.addView(aiKeyView)
 
+        // ------------------------------------------------------------ 고급
+        val advancedCard = addCard(
+            page,
+            "고급 · 사용자 서버 / 바이두",
+            "직접 만든 번역 서버(MyMemory 형식)나 바이두 오픈플랫폼을 쓸 때만 채우세요."
+        )
+        advancedCard.addView(fieldLabel("사용자 번역 서버 주소"))
+        endpointView = textField("https://... (MyMemory 형식 q, langpair)", config.endpoint)
+        advancedCard.addView(endpointView)
+        advancedCard.addView(fieldLabel("바이두 APPID / 키"))
+        baiduAppIdView = textField("APPID", config.baiduAppId)
+        advancedCard.addView(baiduAppIdView)
+        baiduKeyView = textField("키(secretKey)", config.baiduKey)
+        advancedCard.addView(baiduKeyView)
+
+        // ------------------------------------------------------------ 도구
+        val toolsCard = addCard(
+            page,
+            "도구 · 확인",
+            "설정을 바꾼 뒤 저장하고, 엔진이 실제로 동작하는지 바로 확인할 수 있습니다."
+        )
         partialView = CheckBox(this).apply {
             text = "부분 화면만 (가운데 영역)"
             isChecked = prefs.getBoolean("partial", false)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
         }
-        content.addView(partialView)
-
-        content.addView(Button(this).apply {
-            text = "로컬(ML Kit) 번역 모델 받기"
-            setOnClickListener { downloadLocalModels() }
-        })
-        modelView = TextView(this).apply {
-            textSize = 13f
-            setTextColor(0xFF555555.toInt())
-        }
-        content.addView(modelView)
-
-        content.addView(Button(this).apply {
-            text = "설정 저장"
-            setOnClickListener { applySettings() }
-        })
-
-        content.addView(Button(this).apply {
-            text = "번역 엔진 확인"
-            setOnClickListener { checkEndpoint() }
-        })
-        testView = TextView(this).apply {
-            textSize = 13f
-            setTextColor(0xFF555555.toInt())
-        }
-        content.addView(testView)
-
-        content.addView(Button(this).apply {
-            text = "플로팅 버튼 띄우기"
-            setOnClickListener { requestCapture() }
-        })
+        toolsCard.addView(partialView)
+        toolsCard.addView(actionRow(
+            primary = { saveSettings() },
+            secondary = { downloadLocalModels() },
+            primaryLabel = "설정 저장",
+            secondaryLabel = "로컬 모델 받기"
+        ))
+        modelView = captionText()
+        toolsCard.addView(modelView)
+        toolsCard.addView(actionRow(
+            primary = { checkEndpoint() },
+            secondary = { requestCapture() },
+            primaryLabel = "번역 엔진 확인",
+            secondaryLabel = "플로팅 버튼 띄우기"
+        ))
+        testView = captionText()
+        toolsCard.addView(testView)
         resultView = TextView(this).apply {
-            text = "버튼을 누르고 화면 공유를 허용한 뒤, 번역할 화면으로 이동하세요."
-            textSize = 16f
+            text = "플로팅 버튼을 누르고 화면 공유를 허용한 뒤, 번역할 화면으로 이동하세요."
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
             setTextIsSelectable(true)
+            setPadding(0, dpInt(8f), 0, 0)
         }
-        content.addView(resultView)
+        toolsCard.addView(resultView)
 
-        setContentView(ScrollView(this).apply { addView(content) })
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(SettingsLayoutSpec.SCREEN_BG)
+            addView(page)
+        })
+        refreshStatus()
         // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
         handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
     }
 
-    private fun sectionLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 13f
-        setTextColor(0xFF444444.toInt())
-        setPadding(0, 18, 0, 4)
+    // ------------------------------------------------------------ 카드형 UI
+
+    private fun buildHero(config: TranslationConfig): View {
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = gradientDrawable(
+                FloatingUiSpec.COL_INDIGO,
+                FloatingUiSpec.COL_SKY,
+                dp(SettingsLayoutSpec.CARD_RADIUS_DP.toFloat())
+            )
+            elevation = dp(6f)
+            setPadding(dpInt(20f), dpInt(20f), dpInt(20f), dpInt(18f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dpInt(SettingsLayoutSpec.CARD_GAP_DP.toFloat()) }
+        }
+        hero.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply {
+                text = AppBrand.NAME
+                textSize = SettingsLayoutSpec.HERO_TITLE_SP
+                setTextColor(0xFFFFFFFF.toInt())
+                setTypeface(typeface, Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply {
+                text = "v${AppBrand.VERSION_NAME}"
+                textSize = SettingsLayoutSpec.CAPTION_SP
+                setTextColor(0xFFFFFFFF.toInt())
+                setPadding(dpInt(9f), dpInt(3f), dpInt(9f), dpInt(3f))
+                background = roundedBackground(0x2EFFFFFF, dp(10f))
+            })
+        })
+        hero.addView(TextView(this).apply {
+            text = AppBrand.HEADER_SUBTITLE
+            textSize = SettingsLayoutSpec.HERO_SUB_SP
+            setTextColor(0xCCFFFFFF.toInt())
+            setPadding(0, dpInt(3f), 0, dpInt(12f))
+        })
+
+        // 상태 패널: 엔진 · 언어 · 화면 공유 · 캐시
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBackground(0x24FFFFFF, dp(16f))
+            setPadding(dpInt(14f), dpInt(12f), dpInt(14f), dpInt(12f))
+        }
+        heroDotView = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                dpInt(SettingsLayoutSpec.STATUS_DOT_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.STATUS_DOT_DP.toFloat())
+            ).apply { marginEnd = dpInt(7f) }
+            background = roundedBackground(FloatingUiSpec.COL_SKY, dp(20f))
+        }
+        heroCaptureView = TextView(this).apply {
+            text = SettingsStatus.captureLabel(SettingsStatus.CaptureState.NEEDS_PERMISSION)
+            textSize = SettingsLayoutSpec.CARD_TITLE_SP
+            setTextColor(0xFFFFFFFF.toInt())
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(heroDotView)
+            addView(heroCaptureView)
+        })
+        heroEngineView = heroRow(panel, "번역 엔진")
+        heroLangView = heroRow(panel, "언어")
+        heroCacheView = heroRow(panel, "캐시")
+        heroDetailView = TextView(this).apply {
+            text = SettingsStatus.detail(SettingsStatus.CaptureState.NEEDS_PERMISSION)
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(0xD9FFFFFF.toInt())
+            setPadding(dpInt(2f), dpInt(8f), 0, 0)
+        }
+        panel.addView(heroDetailView)
+        hero.addView(panel)
+
+        heroActionView = TextView(this).apply {
+            text = SettingsStatus.actionLabel(SettingsStatus.CaptureState.NEEDS_PERMISSION)
+            textSize = SettingsLayoutSpec.CARD_TITLE_SP
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(FloatingUiSpec.COL_INDIGO)
+            background = roundedBackground(0xFFFFFFFF.toInt(), dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat())
+            ).apply { topMargin = dpInt(14f) }
+            isClickable = true
+            setOnClickListener { requestCapture() }
+        }
+        hero.addView(heroActionView)
+        return hero
     }
+
+    /** 히어로 상태 패널의 "항목 : 값" 한 줄. 값 뷰를 돌려줍니다. */
+    private fun heroRow(parent: LinearLayout, label: String): TextView {
+        val value = TextView(this).apply {
+            text = "-"
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            setTextColor(0xFFFFFFFF.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        parent.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(2f), dpInt(3f), 0, 0)
+            addView(TextView(context).apply {
+                text = label
+                textSize = SettingsLayoutSpec.CAPTION_SP
+                setTextColor(0xB3FFFFFF.toInt())
+            }, LinearLayout.LayoutParams(dpInt(64f), ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(value, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        })
+        return value
+    }
+
+    /** 흰 카드 하나를 페이지에 추가하고, 내용을 넣을 컨테이너를 돌려줍니다. */
+    private fun addCard(page: LinearLayout, title: String, subtitle: String?): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBackground(
+                SettingsLayoutSpec.CARD_BG,
+                dp(SettingsLayoutSpec.CARD_RADIUS_DP.toFloat()),
+                SettingsLayoutSpec.CARD_STROKE,
+                dp(1f)
+            )
+            elevation = dp(2f)
+            setPadding(
+                dpInt(SettingsLayoutSpec.CARD_PAD_X_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.CARD_PAD_Y_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.CARD_PAD_X_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.CARD_PAD_Y_DP.toFloat())
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dpInt(SettingsLayoutSpec.CARD_GAP_DP.toFloat()) }
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            textSize = SettingsLayoutSpec.CARD_TITLE_SP
+            setTextColor(SettingsLayoutSpec.TITLE)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        if (subtitle != null) {
+            card.addView(TextView(this).apply {
+                text = subtitle
+                textSize = SettingsLayoutSpec.CAPTION_SP
+                setTextColor(SettingsLayoutSpec.SUBTITLE)
+                setPadding(0, dpInt(3f), 0, dpInt(4f))
+            })
+        }
+        page.addView(card)
+        return card
+    }
+
+    private fun fieldLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = SettingsLayoutSpec.CAPTION_SP
+        setTextColor(SettingsLayoutSpec.SUBTITLE)
+        setPadding(0, dpInt(10f), 0, dpInt(3f))
+    }
+
+    private fun captionText(): TextView = TextView(this).apply {
+        textSize = SettingsLayoutSpec.CAPTION_SP
+        setTextColor(SettingsLayoutSpec.SUBTITLE)
+        setPadding(0, dpInt(4f), 0, 0)
+    }
+
+    private fun textField(hint: String, value: String): EditText = EditText(this).apply {
+        this.hint = hint
+        setText(value)
+        textSize = SettingsLayoutSpec.CARD_BODY_SP
+        setTextColor(SettingsLayoutSpec.TITLE)
+        setHintTextColor(SettingsLayoutSpec.SUBTITLE)
+        setSingleLine(true)
+        background = roundedBackground(0xFFF6F8FC.toInt(), dp(12f), SettingsLayoutSpec.CARD_STROKE, dp(1f))
+        setPadding(dpInt(12f), dpInt(10f), dpInt(12f), dpInt(10f))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpInt(6f) }
+    }
+
+    /** 카드 안의 두 버튼 한 줄(왼쪽=주요, 오른쪽=보조). */
+    private fun actionRow(
+        primary: () -> Unit,
+        secondary: () -> Unit,
+        primaryLabel: String,
+        secondaryLabel: String
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dpInt(10f), 0, 0)
+        addView(TextView(context).apply {
+            text = primaryLabel
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            background = gradientDrawable(
+                FloatingUiSpec.COL_INDIGO,
+                FloatingUiSpec.COL_SKY,
+                dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f)
+            )
+            isClickable = true
+            setOnClickListener { primary() }
+        }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f))
+        addView(TextView(context).apply {
+            text = secondaryLabel
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            gravity = Gravity.CENTER
+            setTextColor(SettingsLayoutSpec.ACCENT)
+            background = roundedBackground(
+                0xFFF1F5FF.toInt(),
+                dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f),
+                0xFFCBD9F7.toInt(),
+                dp(1f)
+            )
+            isClickable = true
+            setOnClickListener { secondary() }
+        }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f).apply {
+            marginStart = dpInt(8f)
+        })
+    }
+
+    /** 설정 화면의 상태 배너를 지금 상태로 다시 그립니다. */
+    private fun refreshStatus() {
+        if (!::heroCaptureView.isInitialized) return
+        val config = runCatching { currentConfigOrNull() }.getOrNull()
+            ?: TranslationConfigStore.load(getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE))
+        val banner = SettingsStatus.banner(
+            config = config,
+            overlayAllowed = Settings.canDrawOverlays(this),
+            projectionActive = ProjectionHolder.projection != null,
+            serviceRunning = CaptureService.isRunning
+        )
+        heroCaptureView.text = banner.captureLabel
+        heroDotView.background = roundedBackground(banner.accent, dp(20f))
+        heroEngineView.text = banner.engineLabel
+        heroLangView.text = banner.languageLabel
+        heroCacheView.text = SettingsStatus.cacheLabel(TranslationClient.cacheSize())
+        heroDetailView.text = banner.detail
+        heroActionView.text = banner.actionLabel
+    }
+
+    private fun currentConfigOrNull(): TranslationConfig? {
+        if (!::sourceSpinner.isInitialized || !::targetSpinner.isInitialized ||
+            !::engineSpinner.isInitialized || !::endpointView.isInitialized ||
+            !::aiProviderSpinner.isInitialized
+        ) return null
+        return currentConfig()
+    }
+
+    /** 스피너를 바꾸면 카드 상태와 설정을 바로 반영합니다. */
+    private fun persistOnSelect(): AdapterView.OnItemSelectedListener =
+        object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                persistConfig()
+                refreshStatus()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
 
     private fun <T> buildSpinner(items: List<T>, label: (T) -> String, selection: Int): Spinner =
         Spinner(this).apply {
@@ -235,7 +529,16 @@ class MainActivity : Activity() {
                 setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
             }
             setSelection(selection.coerceIn(0, (items.size - 1).coerceAtLeast(0)))
+            background = roundedBackground(
+                0xFFF6F8FC.toInt(),
+                dp(12f),
+                SettingsLayoutSpec.CARD_STROKE,
+                dp(1f)
+            )
+            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
         }
+
+    // ------------------------------------------------------------ 설정 값
 
     private fun currentConfig(): TranslationConfig {
         val source = LanguageCatalog.sourceCodes.getOrElse(sourceSpinner.selectedItemPosition) {
@@ -264,10 +567,16 @@ class MainActivity : Activity() {
     }
 
     private fun persistConfig(): TranslationConfig {
-        val config = currentConfig()
+        // 카드 화면을 만드는 중(스피너 초기 선택 콜백)에는 아직 만들어지지 않은 칸이 있을 수 있어,
+        // 읽을 수 있는 값만 모아 저장합니다.
+        val config = runCatching { currentConfig() }.getOrElse {
+            TranslationConfigStore.load(getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE))
+        }
         val prefs = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         TranslationConfigStore.save(prefs, config)
-        prefs.edit().putBoolean("partial", partialView.isChecked).apply()
+        if (::partialView.isInitialized) {
+            prefs.edit().putBoolean("partial", partialView.isChecked).apply()
+        }
         ProjectionHolder.config = config
         return config
     }
@@ -279,8 +588,9 @@ class MainActivity : Activity() {
     )
 
     /** 설정을 저장만 합니다. 화면 공유 세션은 건드리지 않고 유지합니다. */
-    private fun applySettings() {
+    private fun saveSettings() {
         persistConfig()
+        refreshStatus()
         resultView.text = if (hasActiveSession()) {
             "설정을 저장했습니다. 화면 공유는 그대로 유지됩니다."
         } else {
@@ -292,7 +602,7 @@ class MainActivity : Activity() {
         if (permissionStage != 0) return
         if (!Settings.canDrawOverlays(this)) {
             permissionStage = 1
-            resultView.text = "다른 앱 위에 표시 권한을 허용해 주세요."
+            resultView.text = "'다른 앱 위에 표시' 권한을 허용해 주세요."
             startActivity(
                 Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -309,6 +619,7 @@ class MainActivity : Activity() {
             resultView.text = "화면 공유를 허용하면 플로팅 버튼이 뜹니다."
             requestCapture()
         }
+        refreshStatus()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -323,6 +634,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        refreshStatus()
         // 다른 앱 위에 표시 권한 화면에서 돌아온 경우에만 다음 권한(화면 공유)으로
         // 이어갑니다. 화면 공유를 거부한 뒤 돌아올 때 다시 묻지 않습니다.
         if (permissionStage == 1 && Settings.canDrawOverlays(this) &&
@@ -337,7 +649,7 @@ class MainActivity : Activity() {
         if (!Settings.canDrawOverlays(this)) {
             permissionStage = 1
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            resultView.text = "다른 앱 위에 표시를 허용한 뒤 다시 눌러 주세요."
+            resultView.text = "'다른 앱 위에 표시'를 허용한 뒤 다시 눌러 주세요."
             return
         }
         persistConfig()
@@ -351,6 +663,7 @@ class MainActivity : Activity() {
                 )
             }
             resultView.text = "화면 공유가 이미 진행 중입니다. 플로팅 버튼을 눌러 번역하세요."
+            refreshStatus()
             moveTaskToBack(true)
             return
         }
@@ -365,6 +678,7 @@ class MainActivity : Activity() {
         if (requestCode != REQUEST_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
             if (!hasActiveSession()) resultView.text = "화면 공유가 허용되지 않았습니다."
+            refreshStatus()
             return
         }
         // Android 14+에서는 mediaProjection 타입 포그라운드 서비스를 먼저
@@ -383,6 +697,7 @@ class MainActivity : Activity() {
             startService(serviceIntent)
         }
         resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분/원문 위치 번역을 고르세요."
+        handler.postDelayed({ refreshStatus() }, 500)
         moveTaskToBack(true)
     }
 
@@ -394,6 +709,7 @@ class MainActivity : Activity() {
     /** 현재 선택한 언어·엔진으로 짧은 문장을 번역해 동작을 확인합니다. */
     private fun checkEndpoint() {
         val config = persistConfig()
+        refreshStatus()
         testView.text = "확인 중... (${TranslationEngines.displayName(config.engine)})"
         Thread({
             val started = System.currentTimeMillis()

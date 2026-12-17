@@ -10,6 +10,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -87,6 +88,24 @@ class CaptureService : Service() {
      */
     private var refreshView: View? = null
 
+    // v1.26: 연속 요청 취소(늦게 온 결과가 새 화면을 덮지 않게), 타임아웃 감시
+    private val gate = RequestGate()
+    private val captureTimeoutRunnable = Runnable { onCaptureTimeout() }
+
+    // v1.26: 카드 탭으로 복사하는 투명 터치 창들(카드 자리만 차지)
+    private val cardTouchLayers = ArrayList<View>()
+    private var cardTapEnabled = true
+
+    // v1.26: 최근 번역 기록 · 결과 창 원문/번역문 전환
+    private val history = TranslationHistory()
+    private var historyPanel: ScrollView? = null
+    private var lastBlocks: List<TranslatedBlock> = emptyList()
+
+    // v1.26: 화면 회전·분할 화면 감지
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastGeometryWidth = 0
+    private var lastGeometryHeight = 0
+
     // v1.24: 마지막 성공 번역 기억(방금 번역 다시 보기), 움직임 숨김 판단, 버블 제스처
     private val recall = TranslationRecall()
     private val motionTracker = MotionHideTracker()
@@ -143,6 +162,15 @@ class CaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // v1.26: 지난 실행에서 쌓인 번역 캐시를 되살립니다(같은 문장은 바로 표시).
+        TranslationClient.restoreCache(
+            getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+                .getString(KEY_CACHE, null)
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             exitService()
@@ -182,6 +210,12 @@ class CaptureService : Service() {
             startForeground(1, notification)
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        cardTapEnabled = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+            .getBoolean(KEY_CARD_TAP, true)
+        registerDisplayListener()
+        val geometry = physicalDisplaySize()
+        lastGeometryWidth = geometry.x
+        lastGeometryHeight = geometry.y
 
         // startForeground를 마친 뒤에야 화면 공유 객체를 만듭니다(Android 14+ 순서 규칙).
         // 새 토큰이 있으면 새 세션을 만들고, 없으면(설정 갱신·서비스 재호출) 살아 있는 세션을 그대로 씁니다.
@@ -457,9 +491,10 @@ class CaptureService : Service() {
             setPadding(dpInt(8f), dpInt(10f), dpInt(8f), dpInt(8f))
         }
         card.addView(menuHeader())
-        // v1.24: 상단에 다시 보기·고정을 둡니다.
+        // v1.24: 상단에 다시 보기·고정을 둡니다. v1.26: 최근 기록과 토글 칩 추가.
         card.addView(recallRow())
-        card.addView(pinRow())
+        card.addView(historyRow())
+        card.addView(toggleChipsRow())
         card.addView(menuDivider())
         card.addView(menuRow(MenuIconKind.FULL, "전체 화면 번역") {
             removeMenu(); capture(null)
@@ -525,28 +560,56 @@ class CaptureService : Service() {
         }
     }
 
-    /** 메뉴 맨 위: 앱 이름과 현재 상태 칩. */
+    /** 메뉴 맨 위: 앱 이름·현재 상태 칩과, 지금 엔진·언어 요약(v1.26). */
     private fun menuHeader(): View {
         val chip = TextView(this).apply {
             text = FloatingUiSpec.statusLabel(bubbleState())
             setTextColor(FloatingUiSpec.COL_TEXT_DIM)
-            textSize = 10.5f
+            textSize = MenuStyle.CHIP_SP
             setPadding(dpInt(8f), dpInt(3f), dpInt(8f), dpInt(3f))
             background = roundedBackground(0x1FFFFFFF, dp(9f))
         }
         menuStateView = chip
+        val config = ProjectionHolder.config
         return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(8f), 0, dpInt(6f), dpInt(6f))
-            addView(TextView(context).apply {
-                text = AppBrand.NAME
-                setTextColor(FloatingUiSpec.COL_TEXT)
-                textSize = 13.5f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                layoutParams = LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(8f), dpInt(2f), dpInt(6f), dpInt(6f))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(context).apply {
+                    text = AppBrand.NAME
+                    setTextColor(FloatingUiSpec.COL_TEXT)
+                    textSize = MenuStyle.HEADER_TITLE_SP
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(chip)
             })
-            addView(chip)
+            // 둘째 줄: 지금 어떤 엔진으로 어느 언어를 번역하는지 한눈에.
+            addView(TextView(context).apply {
+                text = MenuStyle.summary(config.engine, config.sourceLang, config.targetLang)
+                setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+                textSize = MenuStyle.HEADER_SUB_SP
+                setPadding(0, dpInt(3f), 0, 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
+    }
+
+    /** 메뉴 위쪽: 최근 번역 기록(v1.26). */
+    private fun historyRow(): View {
+        val count = history.size
+        val label = if (count > 0) "최근 번역 기록 · ${count}건" else "최근 번역 기록 · 없음"
+        return menuRow(
+            MenuIconKind.HISTORY,
+            label,
+            tint = if (count > 0) FloatingUiSpec.COL_TEXT else FloatingUiSpec.COL_TEXT_DIM,
+            dimmed = count <= 0
+        ) {
+            removeMenu()
+            showHistoryPanel()
         }
     }
 
@@ -564,46 +627,19 @@ class CaptureService : Service() {
         }
     }
 
-    /** 메뉴 위쪽: 번역 고정 토글. 켜 두면 화면이 움직여도 번역 상자가 유지됩니다. */
-    private fun pinRow(): View {
-        val value = TextView(this).apply {
-            text = if (pinned) "켜짐" else "꺼짐"
-            setTextColor(if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT_DIM)
-            textSize = 11f
-            setPadding(dpInt(9f), dpInt(3f), dpInt(9f), dpInt(3f))
-            background = roundedBackground(if (pinned) 0x2E2CB2F8 else 0x1FFFFFFF, dp(10f))
-        }
-        val icon = MenuIconView(this).apply {
-            kind = MenuIconKind.PIN
-            color = if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
-        }
-        return LinearLayout(this).apply {
+    /**
+     * 메뉴 위쪽: 알약 칩 둘 — 번역 고정 / 카드 탭 복사(v1.26).
+     *
+     * v1.24의 '번역 고정' 한 줄짜리 토글을 칩으로 줄여, 두 가지를 한 줄에 모았습니다.
+     */
+    private fun toggleChipsRow(): View {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(10f), 0, dpInt(12f), 0)
-            background = rippleBackground(0x00000000, dp(14f), 0x2EFFFFFF)
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP.toFloat())
-            )
-            addView(icon, LinearLayout.LayoutParams(dpInt(20f), dpInt(20f)).apply {
-                marginEnd = dpInt(10f)
-            })
-            addView(TextView(context).apply {
-                text = "번역 고정"
-                setTextColor(FloatingUiSpec.COL_TEXT)
-                textSize = 13.5f
-                maxLines = 1
-            }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
-            addView(value)
-            setOnClickListener {
-                pinned = !pinned
-                value.text = if (pinned) "켜짐" else "꺼짐"
-                value.setTextColor(if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT_DIM)
-                value.background =
-                    roundedBackground(if (pinned) 0x2E2CB2F8 else 0x1FFFFFFF, dp(10f))
-                icon.color = if (pinned) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
+            setPadding(dpInt(8f), dpInt(4f), dpInt(8f), dpInt(4f))
+        }
+        row.addView(
+            toggleChip(MenuIconKind.PIN, "고정", pinned) { value ->
+                pinned = value
                 // 고정을 풀면 다시 유예 시간부터 셉니다(끄자마자 사라지지 않게).
                 if (!pinned) motionTracker.restart(SystemClock.uptimeMillis())
                 updateBubbleState()
@@ -611,6 +647,72 @@ class CaptureService : Service() {
                     if (pinned) "번역 고정 켜짐 · 화면이 움직여도 유지" else "번역 고정 꺼짐 · 화면이 움직이면 숨김",
                     autoHideMs = 1_800
                 )
+            },
+            LinearLayout.LayoutParams(0, dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP - 10f), 1f)
+        )
+        row.addView(
+            toggleChip(MenuIconKind.COPY, "카드 복사", cardTapEnabled) { value ->
+                cardTapEnabled = value
+                getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+                    .edit().putBoolean(KEY_CARD_TAP, value).apply()
+                if (value) rebuildCardTouchLayers(lastBlocks) else clearCardTouchLayers()
+                showStatus(
+                    if (value) "카드 탭 복사 켜짐 · 카드를 누르면 번역문, 길게 누르면 원문" else "카드 탭 복사 꺼짐",
+                    autoHideMs = 2_200
+                )
+            },
+            LinearLayout.LayoutParams(0, dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP - 10f), 1f).apply {
+                marginStart = dpInt(6f)
+            }
+        )
+        return row
+    }
+
+    /** 켜짐/꺼짐 알약 칩 하나. 누를 때마다 상태를 뒤집고 [onToggle]로 알립니다. */
+    private fun toggleChip(
+        kind: MenuIconKind,
+        label: String,
+        initial: Boolean,
+        onToggle: (Boolean) -> Unit
+    ): View {
+        var value = initial
+        val icon = MenuIconView(this).apply {
+            this.kind = kind
+            color = if (value) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
+        }
+        val text = TextView(this).apply {
+            this.text = label
+            textSize = MenuStyle.CHIP_SP
+            maxLines = 1
+            setTextColor(if (value) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(9f), 0, dpInt(9f), 0)
+            background = rippleBackground(
+                if (value) MenuStyle.CHIP_ON_BG else MenuStyle.CHIP_OFF_BG,
+                dp(14f),
+                0x2EFFFFFF
+            )
+            isClickable = true
+            addView(icon, LinearLayout.LayoutParams(dpInt(16f), dpInt(16f)).apply {
+                marginEnd = dpInt(6f)
+            })
+            addView(text, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+            layoutParams = LinearLayout.LayoutParams(
+                0, dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP - 10f), 1f
+            )
+            setOnClickListener {
+                value = !value
+                background = rippleBackground(
+                    if (value) MenuStyle.CHIP_ON_BG else MenuStyle.CHIP_OFF_BG,
+                    dp(14f),
+                    0x2EFFFFFF
+                )
+                icon.color = if (value) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT
+                text.setTextColor(if (value) FloatingUiSpec.COL_SKY else FloatingUiSpec.COL_TEXT)
+                onToggle(value)
             }
         }
     }
@@ -1002,6 +1104,15 @@ class CaptureService : Service() {
                 waitAgain(refresh = false)
                 return
             }
+            // v1.26: 회전·분할 화면 직후에는 화면 크기와 다른 옛 프레임이 한두 장 들어옵니다.
+            // 그 프레임을 쓰면 번역 카드가 원문과 어긋나므로, 남은 시도가 있으면 버리고 다시 기다립니다.
+            if (FrameSizePolicy.mismatch(image.width, image.height, captureWidth, captureHeight) &&
+                policy.attemptsLeft() > 0
+            ) {
+                image.close()
+                waitAgain(refresh = true)
+                return
+            }
             policy.onAcquireSuccess()
             when (policy.onFrame(image.timestamp, hiddenAtNanos)) {
                 FrameCapturePolicy.Action.USE_FRAME -> finish(image)
@@ -1108,12 +1219,20 @@ class CaptureService : Service() {
     private fun capture(region: Rect?, force: Boolean = false) {
         val blockRequest = blockMode
         blockMode = false
-        if (capturing) return
+        if (capturing) {
+            // v1.26: 조용히 무시하지 않고 지금 무엇이 진행 중인지 알려 줍니다.
+            showStatus("번역 중입니다 · 끝난 뒤 다시 눌러 주세요", autoHideMs = 1_600)
+            return
+        }
         if (ProjectionHolder.projection == null) {
             requestProjectionFromUser()
             return
         }
+        // v1.26: 새 요청 토큰. 이전 요청의 늦은 콜백은 이 토큰이 아니면 무시됩니다.
+        val token = gate.begin()
+        hideHistoryPanel()
         capturing = true
+        armCaptureWatchdog()
         floatButton?.state = FloatingUiSpec.BubbleState.WORKING
         if (!force) lastRegion = region
         val config = TranslationConfigStore.load(
@@ -1127,15 +1246,16 @@ class CaptureService : Service() {
         captureHandler.post {
             drainReader()
             mainHandler.post {
-                if (!capturing) return@post
+                if (!gate.isCurrent(token) || !capturing) return@post
                 // 가린 시각을 기억해 두었다가, 그보다 먼저 만들어진 프레임(오버레이가 찍힌 것)은 버립니다.
                 val hiddenAtNanos = System.nanoTime()
                 hideChromeForCapture()
                 mainHandler.postDelayed({
+                    if (!gate.isCurrent(token) || !capturing) return@postDelayed
                     val hadReader = imageReader != null
                     val reader = ensureDisplay()
                     if (reader == null) {
-                        capturing = false
+                        finishCapture(token)
                         restoreChromeAfterCapture()
                         if (ProjectionHolder.projection == null) {
                             requestProjectionFromUser()
@@ -1145,11 +1265,43 @@ class CaptureService : Service() {
                         return@postDelayed
                     }
                     FrameWaiter(reader, freshReader = !hadReader, hiddenAtNanos = hiddenAtNanos) { image ->
-                        handleFrame(image, region, config, blockRequest, force)
+                        handleFrame(image, region, config, blockRequest, force, token)
                     }.start()
                 }, FrameCapturePolicy.DEFAULT_SETTLE_MS)
             }
         }
+    }
+
+    /**
+     * v1.26: 캡처 하나에 걸어 두는 시간 감시.
+     * 네트워크가 응답 없이 끊기거나 OCR 콜백이 오지 않아도 '번역 중'으로 굳지 않게 합니다.
+     */
+    private fun armCaptureWatchdog() {
+        mainHandler.removeCallbacks(captureTimeoutRunnable)
+        mainHandler.postDelayed(
+            captureTimeoutRunnable,
+            CaptureWatchdogPolicy.timeoutFor(ProjectionHolder.config.engine)
+        )
+    }
+
+    private fun onCaptureTimeout() {
+        if (!capturing) return
+        gate.cancel()
+        capturing = false
+        restoreChromeAfterCapture()
+        updateBubbleState()
+        showStatus("번역이 응답하지 않아 취소했습니다 · 다시 시도해 주세요", autoHideMs = 2_600)
+    }
+
+    /**
+     * v1.26: 번역 한 건의 끝. 토큰이 최신일 때만 '번역 중' 상태를 풉니다.
+     * (늦게 끝난 예전 요청이 새 요청의 상태를 건드리지 않게)
+     */
+    private fun finishCapture(token: Long) {
+        if (!gate.isCurrent(token)) return
+        capturing = false
+        mainHandler.removeCallbacks(captureTimeoutRunnable)
+        mainHandler.post { updateBubbleState() }
     }
 
     private fun handleFrame(
@@ -1157,11 +1309,18 @@ class CaptureService : Service() {
         region: Rect?,
         config: TranslationConfig,
         blockRequest: Boolean,
-        force: Boolean
+        force: Boolean,
+        token: Long
     ) {
+        // v1.26: 취소된(더 새로운 요청이 있거나 화면이 바뀐) 캡처의 늦은 프레임은 버립니다.
+        if (!gate.isCurrent(token)) {
+            runCatching { image?.close() }
+            return
+        }
         if (image == null) {
-            capturing = false
+            finishCapture(token)
             mainHandler.post {
+                if (!gate.isCurrent(token)) return@post
                 restoreChromeAfterCapture()
                 // v1.25: 여러 번 시도해도 프레임을 못 얻었을 때 바로 에러로 끝내지 않고,
                 // 기억해 둔 직전 번역이라도 보여 줍니다(왜 그런지도 함께 알립니다).
@@ -1181,22 +1340,27 @@ class CaptureService : Service() {
         }
         val frameWidth = image.width
         val frameHeight = image.height
+        // v1.26: 버퍼는 어떤 경우에도 닫습니다(안 닫으면 maxImages 가 차서 다음 캡처가 실패).
         runCatching { image.close() }
         mainHandler.post { restoreChromeAfterCapture() }
         if (bitmap == null) {
-            capturing = false
-            mainHandler.post { showResult("캡처에 실패했습니다. 화면을 살짝 건드린 뒤 다시 시도해 주세요.") }
+            finishCapture(token)
+            mainHandler.post {
+                if (gate.isCurrent(token)) {
+                    showResult("캡처에 실패했습니다. 화면을 살짝 건드린 뒤 다시 시도해 주세요.")
+                }
+            }
             return
         }
         // 버퍼가 화면과 다른 크기로 남아 있으면(회전 직후) 화면 크기로 맞춥니다.
         val scaled = if (captureWidth > 0 && captureHeight > 0 &&
-            (frameWidth != captureWidth || frameHeight != captureHeight)
+            FrameSizePolicy.mismatch(frameWidth, frameHeight, captureWidth, captureHeight)
         ) {
             val resized = runCatching {
                 Bitmap.createScaledBitmap(bitmap, captureWidth, captureHeight, true)
             }.getOrNull()
             if (resized != null && resized !== bitmap) {
-                bitmap.recycle()
+                runCatching { bitmap.recycle() }
                 resized
             } else {
                 bitmap
@@ -1204,7 +1368,7 @@ class CaptureService : Service() {
         } else {
             bitmap
         }
-        processCapture(scaled, region, config, blockRequest, force)
+        processCapture(scaled, region, config, blockRequest, force, token)
     }
 
     private fun hideChromeForCapture() {
@@ -1214,6 +1378,7 @@ class CaptureService : Service() {
         clearBlocks()
         hideStatus()
         removeMenu()
+        hideHistoryPanel()
         // 강제 리프레시용 창이 남아 있으면 같이 정리합니다(캡처 프레임에 섞이지 않게).
         releaseScreenRefresh()
     }
@@ -1222,13 +1387,97 @@ class CaptureService : Service() {
         floatButton?.visibility = View.VISIBLE
     }
 
+    // --------------------------------------------------- display changes (v1.26)
+
+    /**
+     * v1.26: 화면 회전·분할 화면·키보드로 화면 크기가 바뀌는 것을 감시합니다.
+     * 크기가 바뀌면 떠 있던 번역 상자가 화면 밖으로 밀리거나 원문과 어긋나므로,
+     * 상자를 지우고 다시 번역하도록 안내하고, 진행 중이던 요청은 취소합니다.
+     * 플로팅 버튼은 새 화면 안으로 다시 자리를 잡습니다.
+     */
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val manager = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+
+            override fun onDisplayRemoved(displayId: Int) {}
+
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                mainHandler.post { onScreenGeometryChanged() }
+            }
+        }
+        runCatching {
+            manager.registerDisplayListener(listener, mainHandler)
+            displayListener = listener
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        val listener = displayListener ?: return
+        displayListener = null
+        runCatching {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        onScreenGeometryChanged()
+    }
+
+    private fun onScreenGeometryChanged() {
+        if (exiting) return
+        val size = physicalDisplaySize()
+        val changed = size.x != lastGeometryWidth || size.y != lastGeometryHeight
+        lastGeometryWidth = size.x
+        lastGeometryHeight = size.y
+        clampBubbleIntoBounds()
+        if (!changed) return
+        // 크기가 바뀌었으니 진행 중인 요청은 버립니다(엉뚱한 좌표로 그려지지 않게).
+        gate.cancel()
+        if (capturing) {
+            capturing = false
+            mainHandler.removeCallbacks(captureTimeoutRunnable)
+            restoreChromeAfterCapture()
+            updateBubbleState()
+        }
+        if (blockOverlay != null || cardTouchLayers.isNotEmpty()) {
+            clearBlocks()
+            hideHistoryPanel()
+            showStatus("화면 크기가 바뀌어 번역 상자를 지웠습니다 · 다시 번역해 주세요", autoHideMs = 2_400)
+        }
+    }
+
+    /** 화면 밖으로 밀린 플로팅 버튼을 새 화면 안으로 되돌립니다. */
+    private fun clampBubbleIntoBounds() {
+        val bubble = floatButton ?: return
+        val params = bubbleParams ?: return
+        val sizePx = dpInt(FloatingUiSpec.BUBBLE_SIZE_DP.toFloat())
+        val screen = physicalDisplaySize()
+        val moved = FloatingUiSpec.clamp(
+            params.x, params.y, sizePx, sizePx, screen.x, screen.y,
+            dpInt(FloatingUiSpec.BUBBLE_MARGIN_DP.toFloat())
+        )
+        if (moved.x == params.x && moved.y == params.y) return
+        params.x = moved.x
+        params.y = moved.y
+        runCatching { windowManager.updateViewLayout(bubble, params) }
+    }
+
     private fun processCapture(
         full: Bitmap,
         requestedRegion: Rect?,
         config: TranslationConfig,
         blockRequest: Boolean,
-        force: Boolean
+        force: Boolean,
+        token: Long
     ) {
+        if (!gate.isCurrent(token)) {
+            runCatching { full.recycle() }
+            return
+        }
         stopMotionWatch()
         if (blockRequest) {
             // 오버레이를 그리기 전 실제 화면(캡처 프레임)을 기준 표본으로 저장해 둡니다.
@@ -1248,7 +1497,7 @@ class CaptureService : Service() {
             val width = region.width().coerceIn(1, full.width - left)
             val height = region.height().coerceIn(1, full.height - top)
             val cropped = Bitmap.createBitmap(full, left, top, width, height)
-            if (cropped !== full) full.recycle()
+            if (cropped !== full) runCatching { full.recycle() }
             cropped
         }
         val offsetX = region?.left ?: 0
@@ -1260,9 +1509,9 @@ class CaptureService : Service() {
             sameRegion(region, cachedRegion) &&
             FrameFingerprint.isSameScreen(fingerprint, lastFingerprint)
         ) {
-            target.recycle()
-            capturing = false
-            mainHandler.post { showCachedResult() }
+            runCatching { target.recycle() }
+            finishCapture(token)
+            mainHandler.post { if (gate.isCurrent(token)) showCachedResult() }
             return
         }
         lastFingerprint = fingerprint
@@ -1273,12 +1522,15 @@ class CaptureService : Service() {
         cachedText = null
 
         if (blockRequest) {
-            mainHandler.post { showStatus("인식 중...") }
+            mainHandler.post { if (gate.isCurrent(token)) showStatus("인식 중...") }
             Translator.recognizeLines(target, config.sourceLang) { lines, ocrMs ->
-                target.recycle()
+                runCatching { target.recycle() }
+                if (!gate.isCurrent(token)) return@recognizeLines
                 if (lines.isEmpty()) {
-                    capturing = false
-                    mainHandler.post { showResult("글자를 찾지 못했습니다.") }
+                    finishCapture(token)
+                    mainHandler.post {
+                        if (gate.isCurrent(token)) showResult(TranslateOutcome.blocksMessage(0, 0))
+                    }
                     return@recognizeLines
                 }
                 val shifted = if (offsetX == 0 && offsetY == 0) {
@@ -1300,22 +1552,37 @@ class CaptureService : Service() {
                     shifted,
                     config,
                     onUpdate = { blocks, _ ->
-                        if (blocks.isNotEmpty()) scheduleBlocks(blocks)
+                        if (blocks.isNotEmpty() && gate.isCurrent(token)) scheduleBlocks(blocks)
                     },
                     onDone = { blocks, failures, translateMs ->
+                        // v1.26: 이미 새 요청·화면 변경으로 취소된 캡처라면 화면을 건드리지 않습니다.
+                        if (!gate.isCurrent(token)) return@translateBlocks
                         cachedBlocks = blocks
-                        capturing = false
                         pendingBlockRender = null
+                        finishCapture(token)
                         if (blocks.isNotEmpty()) {
                             // v1.24: 지워지거나 닫혀도 바로 다시 볼 수 있게 마지막 성공 번역을 기억합니다.
                             recall.recordBlocks(blocks, blocks.size, SystemClock.uptimeMillis())
+                            // v1.26: 최근 번역 기록에도 쌓아 두고, 캐시를 디스크에 남깁니다.
+                            history.addBlocks(blocks, SystemClock.uptimeMillis())
+                            persistCache()
                         }
                         mainHandler.post {
+                            if (!gate.isCurrent(token)) return@post
                             if (blocks.isEmpty()) {
-                                showResult(if (failures > 0) "번역 서버 연결 실패" else "글자를 찾지 못했습니다.")
+                                val message = TranslateOutcome.blocksMessage(0, failures)
+                                showResult(message)
+                                if (recall.isAvailable) {
+                                    showStatus("방금 번역은 버블 길게 누르기로 다시 볼 수 있습니다", autoHideMs = 2_400)
+                                }
                             } else {
                                 showBlocks(blocks)
-                                showStatus(statusText(ocrMs, translateMs, blocks.size, failures), autoHideMs = 2_500)
+                                val note = TranslateOutcome.partialNote(failures, shifted.size)
+                                val line = statusText(ocrMs, translateMs, blocks.size, failures)
+                                showStatus(
+                                    if (note.isEmpty()) line else "$line · $note",
+                                    autoHideMs = 2_500
+                                )
                                 armMotionWatch()
                             }
                         }
@@ -1323,22 +1590,33 @@ class CaptureService : Service() {
                 )
             }
         } else {
-            mainHandler.post { showStatus("인식 중...") }
+            mainHandler.post { if (gate.isCurrent(token)) showStatus("인식 중...") }
             Translator.recognizeText(target, config.sourceLang) { text, ocrMs ->
-                target.recycle()
+                runCatching { target.recycle() }
+                if (!gate.isCurrent(token)) return@recognizeText
                 if (text.isBlank()) {
-                    capturing = false
-                    mainHandler.post { showResult("글자를 찾지 못했습니다.") }
+                    finishCapture(token)
+                    mainHandler.post {
+                        if (gate.isCurrent(token)) showResult(TranslateOutcome.textMessage("", ""))
+                    }
                     return@recognizeText
                 }
                 Translator.translateText(text, config) { translated, translateMs ->
+                    if (!gate.isCurrent(token)) return@translateText
                     cachedText = translated
-                    capturing = false
+                    finishCapture(token)
                     if (translated.isNotBlank()) {
                         recall.recordText(translated, SystemClock.uptimeMillis())
+                        history.addText(translated, text, SystemClock.uptimeMillis())
+                        persistCache()
                     }
                     mainHandler.post {
-                        showResult(translated, statusText(ocrMs, translateMs, 0, 0))
+                        if (!gate.isCurrent(token)) return@post
+                        showResult(
+                            translated,
+                            statusText(ocrMs, translateMs, 0, 0),
+                            original = text
+                        )
                     }
                 }
             }
@@ -1457,8 +1735,81 @@ class CaptureService : Service() {
     private fun clearBlocks() {
         stopMotionWatch()
         pendingBlockRender = null
+        clearCardTouchLayers()
         removeOverlay(blockOverlay)
         blockOverlay = null
+        lastBlocks = emptyList()
+    }
+
+    /**
+     * v1.26: 번역 카드 자리마다 투명한 터치 창을 얹어 탭/길게 누르기 복사를 받습니다.
+     * 창 전체를 터치 가능하게 만들면 아래 앱을 조작할 수 없으므로 카드 크기만큼만 얹습니다.
+     */
+    private fun rebuildCardTouchLayers(blocks: List<TranslatedBlock>) {
+        clearCardTouchLayers()
+        if (!cardTapEnabled || blocks.isEmpty()) return
+        if (!::windowManager.isInitialized) return
+        val screen = physicalDisplaySize()
+        val boxes = blocks.map { block ->
+            ScreenBox(block.rect.left, block.rect.top, block.rect.right, block.rect.bottom)
+        }
+        val layers = BlockTapSpec.planLayers(boxes, screen.x, screen.y)
+        for (box in layers) {
+            val index = BlockTapSpec.indexAt(
+                boxes, box.left + box.width / 2f, box.top + box.height / 2f
+            )
+            val block = blocks.getOrNull(index) ?: continue
+            addCardTouchLayer(box, block, blocks.size)
+        }
+    }
+
+    private fun clearCardTouchLayers() {
+        if (cardTouchLayers.isEmpty()) return
+        for (view in cardTouchLayers) removeOverlay(view)
+        cardTouchLayers.clear()
+    }
+
+    private fun addCardTouchLayer(box: ScreenBox, block: TranslatedBlock, total: Int) {
+        val layer = View(this)
+        val params = overlayParams(
+            box.width,
+            box.height,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = box.left
+            y = box.top
+        }
+        var downAt = 0L
+        layer.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downAt = SystemClock.uptimeMillis()
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val longPress = BlockTapSpec.isLongPress(
+                        downAt, SystemClock.uptimeMillis()
+                    )
+                    copyBlock(block, original = longPress, total = total)
+                    true
+                }
+                else -> true
+            }
+        }
+        runCatching { windowManager.addView(layer, params) }
+            .onSuccess { cardTouchLayers.add(layer) }
+    }
+
+    /** 카드 탭/길게 누르기: 번역문 또는 원문을 클립보드로 복사하고 짧게 알립니다. */
+    private fun copyBlock(block: TranslatedBlock, original: Boolean, total: Int) {
+        val text = if (original) block.original else block.translated
+        if (text.isBlank()) return
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(
+            ClipData.newPlainText(if (original) "원문" else "번역", text)
+        )
+        toast(BlockTapSpec.copyMessage(true, total, original))
     }
 
     /**
@@ -1481,6 +1832,8 @@ class CaptureService : Service() {
     private fun showBlocks(blocks: List<TranslatedBlock>) {
         val view = blockOverlay ?: createBlockOverlay() ?: return
         view.setBlocks(blocks, physicalDisplaySize().x)
+        lastBlocks = blocks
+        rebuildCardTouchLayers(blocks)
         hideStatus()
         updateBubbleState()
     }
@@ -1500,6 +1853,122 @@ class CaptureService : Service() {
             created
         } catch (_: RuntimeException) {
             null
+        }
+    }
+
+    // ------------------------------------------------------- history (v1.26)
+
+    private fun hideHistoryPanel() {
+        removeOverlay(historyPanel)
+        historyPanel = null
+    }
+
+    /**
+     * v1.26: 최근 번역 기록 창. 한 줄을 누르면 번역문, 길게 누르면 원문을 복사합니다.
+     */
+    private fun showHistoryPanel() {
+        hideHistoryPanel()
+        if (history.isEmpty) {
+            showStatus("최근 번역 기록이 없습니다 · 먼저 한 번 번역해 주세요", autoHideMs = 2_000)
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBackground(
+                FloatingUiSpec.COL_CARD, dp(22f),
+                FloatingUiSpec.COL_CARD_STROKE, dp(1f)
+            )
+            elevation = dp(16)
+            setPadding(dpInt(16f), dpInt(16f), dpInt(16f), dpInt(10f))
+        }
+        card.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(4f), 0, dpInt(4f), dpInt(6f))
+            addView(MenuIconView(context).apply {
+                kind = MenuIconKind.HISTORY
+                color = FloatingUiSpec.COL_SKY
+            }, LinearLayout.LayoutParams(dpInt(18f), dpInt(18f)).apply { marginEnd = dpInt(8f) })
+            addView(TextView(context).apply {
+                text = "최근 번역 ${history.size}건"
+                setTextColor(FloatingUiSpec.COL_TEXT)
+                textSize = 13.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+        })
+        for (entry in history.entries().take(MAX_HISTORY_ROWS)) {
+            card.addView(historyRowView(entry, now))
+        }
+        card.addView(menuDivider())
+        card.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dpInt(4f), 0, 0)
+            addView(resultAction("기록 지우기", primary = false) {
+                history.clear()
+                hideHistoryPanel()
+                showStatus("최근 번역 기록을 지웠습니다", autoHideMs = 1_600)
+            })
+            addView(resultAction("닫기", primary = true) { hideHistoryPanel() })
+        })
+        val scroll = ScrollView(this).apply { addView(card) }
+        val screen = physicalDisplaySize()
+        val params = overlayParams(
+            (resources.displayMetrics.widthPixels * 0.92).toInt(),
+            min((screen.y * 0.72f).toInt(), dpInt(520f))
+        ).apply { gravity = Gravity.CENTER }
+        try {
+            windowManager.addView(scroll, params)
+            historyPanel = scroll
+        } catch (_: RuntimeException) {
+            historyPanel = null
+        }
+    }
+
+    private fun historyRowView(entry: TranslationHistory.Entry, nowMs: Long): View {
+        fun copy(original: Boolean) {
+            val text = if (original) entry.original else entry.translated
+            if (text.isBlank()) return
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            clipboard?.setPrimaryClip(
+                ClipData.newPlainText(if (original) "원문" else "번역", text)
+            )
+            toast(BlockTapSpec.copyMessage(entry.isBlocks, entry.lineCount, original))
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
+            background = rippleBackground(MenuStyle.ROW_BG, dp(14f), 0x2EFFFFFF)
+            isClickable = true
+            isLongClickable = true
+            setOnClickListener { copy(original = false) }
+            setOnLongClickListener {
+                copy(original = true)
+                true
+            }
+            addView(TextView(context).apply {
+                text = TranslationHistory.rowLabel(entry, nowMs)
+                setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+                textSize = 10.5f
+            })
+            addView(TextView(context).apply {
+                text = entry.preview()
+                setTextColor(FloatingUiSpec.COL_TEXT)
+                textSize = 13f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dpInt(2f), 0, 0)
+            })
+        }
+    }
+
+    /** 번역 캐시를 디스크에 남깁니다(다음 실행에서 바로 재사용). */
+    private fun persistCache() {
+        runCatching {
+            getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_CACHE, TranslationClient.cacheSnapshot())
+                .apply()
         }
     }
 
@@ -1730,10 +2199,11 @@ class CaptureService : Service() {
 
     // ------------------------------------------------------- result panel
 
-    private fun showResult(text: String, footer: String? = null) {
+    private fun showResult(text: String, footer: String? = null, original: String? = null) {
         removeOverlay(resultView)
         hideStatus()
         updateBubbleState()
+        val state = ResultViewState(original, text)
         val corner = dp(22f)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1744,6 +2214,11 @@ class CaptureService : Service() {
             elevation = dp(16)
             setPadding(dpInt(20f), dpInt(18f), dpInt(20f), dpInt(14f))
         }
+        val headerView = TextView(this).apply {
+            this.text = state.header()
+            setTextColor(FloatingUiSpec.COL_TEXT_DIM)
+            textSize = 11.5f
+        }
         panel.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1751,20 +2226,17 @@ class CaptureService : Service() {
                 kind = MenuIconKind.TEXT
                 color = FloatingUiSpec.COL_SKY
             }, LinearLayout.LayoutParams(dpInt(18f), dpInt(18f)).apply { marginEnd = dpInt(8f) })
-            addView(TextView(context).apply {
-                this.text = "번역 결과"
-                setTextColor(FloatingUiSpec.COL_TEXT_DIM)
-                textSize = 11.5f
-            })
+            addView(headerView)
         })
-        panel.addView(TextView(this).apply {
-            this.text = text
+        val bodyView = TextView(this).apply {
+            this.text = state.currentText()
             setTextColor(FloatingUiSpec.COL_TEXT)
             textSize = 16f
             setLineSpacing(dp(4f), 1f)
             setPadding(0, dpInt(10f), 0, dpInt(6f))
             setTextIsSelectable(true)
-        })
+        }
+        panel.addView(bodyView)
         if (footer != null) {
             panel.addView(TextView(this).apply {
                 this.text = footer
@@ -1777,11 +2249,22 @@ class CaptureService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             setPadding(0, dpInt(8f), 0, 0)
+            if (state.canToggle) {
+                val swap = resultAction(state.toggleLabel(), primary = false) {}
+                swap.setOnClickListener {
+                    if (!state.toggle()) return@setOnClickListener
+                    bodyView.text = state.currentText()
+                    headerView.text = state.header()
+                    (swap as TextView).text = state.toggleLabel()
+                }
+                addView(swap)
+            }
             addView(resultAction("다시 번역", primary = false) { capture(lastRegion, force = true) })
             addView(resultAction("복사", primary = false) {
+                val body = state.currentText()
                 val clipboard = getSystemService(ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(ClipData.newPlainText("번역", text))
-                showStatus("복사했습니다", autoHideMs = 1_500)
+                clipboard?.setPrimaryClip(ClipData.newPlainText(state.copyLabel(), body))
+                showStatus("${state.copyLabel()}을 복사했습니다", autoHideMs = 1_500)
             })
             addView(resultAction("닫기", primary = true) {
                 removeOverlay(resultView)
@@ -1831,11 +2314,17 @@ class CaptureService : Service() {
     /** 플로팅 버튼·번역 상자·화면 공유를 모두 정리하고 서비스를 완전히 종료합니다. */
     private fun exitService() {
         exiting = true
+        gate.cancel()
+        mainHandler.removeCallbacks(captureTimeoutRunnable)
+        unregisterDisplayListener()
         stopMotionWatch()
         motionTracker.reset()
         bubbleTaps.cancel()
         mainHandler.removeCallbacks(bubbleTapRunnable)
         pinned = false
+        hideHistoryPanel()
+        clearCardTouchLayers()
+        persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         hideStatus()
         removeMenu()
@@ -1864,10 +2353,16 @@ class CaptureService : Service() {
         exiting = true
         isRunning = false
         capturing = false
+        gate.cancel()
+        mainHandler.removeCallbacks(captureTimeoutRunnable)
+        unregisterDisplayListener()
         stopMotionWatch()
         motionTracker.reset()
         bubbleTaps.cancel()
         mainHandler.removeCallbacks(bubbleTapRunnable)
+        hideHistoryPanel()
+        clearCardTouchLayers()
+        persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         releaseScreenRefresh()
         releaseDisplay()
@@ -1901,5 +2396,14 @@ class CaptureService : Service() {
 
         /** 알림 채널 id. 기존 사용자의 채널 설정을 유지하려고 값을 그대로 둡니다. */
         private const val NOTIFICATION_CHANNEL_ID = "capture"
+
+        /** v1.26: 번역 캐시 저장 키(SharedPreferences `tr_prefs`). */
+        const val KEY_CACHE = "translate_cache"
+
+        /** v1.26: 카드 탭 복사 켜짐/꺼짐 키. */
+        const val KEY_CARD_TAP = "card_tap_copy"
+
+        /** 최근 번역 기록 창에 한 번에 보여 줄 줄 수. */
+        private const val MAX_HISTORY_ROWS = 8
     }
 }

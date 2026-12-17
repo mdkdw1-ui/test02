@@ -1,0 +1,181 @@
+package com.dsa.test02
+
+/**
+ * v1.26: 설정 화면 상단의 **상태 배너** 규칙.
+ *
+ * v1.25까지 설정 화면은 라벨·스피너·버튼이 세로로 늘어선 목록이라, 지금 어떤 엔진으로
+ * 어느 언어를 번역하는지, 화면 공유가 살아 있는지 한눈에 보이지 않았습니다.
+ * v1.26은 화면 맨 위에 카드형 배너를 두고
+ * - 번역 엔진, 원문 → 번역 언어, 화면 공유 상태를 한 줄씩,
+ * - 상태에 맞는 색(실행 중=초록, 끊김=노랑, 권한 필요=회색/스카이)과
+ * - 지금 눌러야 할 버튼 이름
+ * 을 정합니다.
+ *
+ * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V126LogicTest])로
+ * 문구·색·상태 전이를 검증합니다.
+ */
+object SettingsStatus {
+    /** 화면 공유·오버레이 권한 상태. */
+    enum class CaptureState {
+        /** 오버레이 권한과 화면 공유가 모두 살아 있음. */
+        LIVE,
+
+        /** 서비스는 살아 있지만 화면 공유 토큰이 끊김(프로세스 재시작 등). */
+        STALE,
+
+        /** 화면 공유를 아직 허용하지 않음. */
+        NEEDS_PERMISSION,
+
+        /** '다른 앱 위에 표시' 권한이 없음. */
+        NEEDS_OVERLAY
+    }
+
+    data class Banner(
+        val engineLabel: String,
+        val languageLabel: String,
+        val captureLabel: String,
+        val state: CaptureState,
+        val accent: Int,
+        val actionLabel: String,
+        val detail: String
+    )
+
+    /** 배너에 쓰는 짧은 엔진 이름(스피너의 긴 이름과 달리 한눈에 읽히게). */
+    fun engineShortLabel(engine: String): String = when (TranslationEngines.normalize(engine)) {
+        TranslationEngines.AUTO -> "자동"
+        TranslationEngines.EDGE -> "Edge 무료"
+        TranslationEngines.LOCAL -> "로컬 ML Kit"
+        TranslationEngines.AI -> "AI"
+        TranslationEngines.MYMEMORY -> "MyMemory"
+        TranslationEngines.BAIDU -> "바이두"
+        TranslationEngines.GOOGLE -> "Google"
+        TranslationEngines.CUSTOM -> "사용자 서버"
+        else -> "자동"
+    }
+
+    /** AI 엔진이면 제공자 이름까지 붙입니다(AI 번역 · Groq). */
+    fun engineLabel(config: TranslationConfig): String {
+        val base = engineShortLabel(config.engine)
+        if (TranslationEngines.normalize(config.engine) != TranslationEngines.AI) return base
+        return "$base · ${AiTranslation.displayName(config.aiProvider)}"
+    }
+
+    fun languageLabel(source: String, target: String): String =
+        "${LanguageCatalog.displayName(source)} → ${LanguageCatalog.displayName(target)}"
+
+    fun captureState(
+        overlayAllowed: Boolean,
+        projectionActive: Boolean,
+        serviceRunning: Boolean
+    ): CaptureState = when {
+        !overlayAllowed -> CaptureState.NEEDS_OVERLAY
+        projectionActive && serviceRunning -> CaptureState.LIVE
+        serviceRunning -> CaptureState.STALE
+        else -> CaptureState.NEEDS_PERMISSION
+    }
+
+    fun captureLabel(state: CaptureState): String = when (state) {
+        CaptureState.LIVE -> "화면 공유 실행 중"
+        CaptureState.STALE -> "화면 공유 끊김"
+        CaptureState.NEEDS_PERMISSION -> "화면 공유 대기"
+        CaptureState.NEEDS_OVERLAY -> "표시 권한 필요"
+    }
+
+    fun accent(state: CaptureState): Int = when (state) {
+        CaptureState.LIVE -> FloatingUiSpec.COL_READY
+        CaptureState.STALE -> FloatingUiSpec.COL_WORKING
+        CaptureState.NEEDS_PERMISSION -> FloatingUiSpec.COL_SKY
+        CaptureState.NEEDS_OVERLAY -> FloatingUiSpec.COL_CORAL
+    }
+
+    fun actionLabel(state: CaptureState): String = when (state) {
+        CaptureState.LIVE -> "플로팅 버튼 띄우기"
+        CaptureState.STALE -> "화면 공유 다시 연결"
+        CaptureState.NEEDS_PERMISSION -> "화면 공유 허용하고 시작"
+        CaptureState.NEEDS_OVERLAY -> "다른 앱 위에 표시 허용"
+    }
+
+    fun detail(state: CaptureState): String = when (state) {
+        CaptureState.LIVE -> "화면 공유가 유지되고 있습니다. 플로팅 버튼을 눌러 번역하세요."
+        CaptureState.STALE -> "서비스는 살아 있지만 화면 공유가 끊겼습니다. 다시 연결해 주세요."
+        CaptureState.NEEDS_PERMISSION -> "화면 공유를 허용하면 플로팅 번역 버튼이 뜹니다."
+        CaptureState.NEEDS_OVERLAY -> "'다른 앱 위에 표시'를 허용해야 번역 카드를 띄울 수 있습니다."
+    }
+
+    fun banner(
+        config: TranslationConfig,
+        overlayAllowed: Boolean,
+        projectionActive: Boolean,
+        serviceRunning: Boolean
+    ): Banner {
+        val state = captureState(overlayAllowed, projectionActive, serviceRunning)
+        return Banner(
+            engineLabel = engineLabel(config),
+            languageLabel = languageLabel(config.sourceLang, config.targetLang),
+            captureLabel = captureLabel(state),
+            state = state,
+            accent = accent(state),
+            actionLabel = actionLabel(state),
+            detail = detail(state)
+        )
+    }
+
+    /** 배너 셋째 줄: 캐시에 쌓인 문장 수(재번역이 즉시 되는지 체감용). */
+    fun cacheLabel(entries: Int): String =
+        if (entries <= 0) "번역 캐시 비어 있음" else "번역 캐시 ${entries}문장"
+}
+
+/**
+ * v1.26 설정 화면의 카드형 레이아웃 값.
+ *
+ * 화면을 카드로 나누고, 카드마다 제목·설명·내용을 같은 여백으로 배치합니다.
+ * 값은 MainActivity 가 그리고, 단위 테스트가 명암비·여백·모서리 하한을 검사합니다.
+ */
+object SettingsLayoutSpec {
+    /** 카드 모서리(둘레) dp. */
+    const val CARD_RADIUS_DP = 20
+
+    /** 카드 안쪽 여백 dp(좌우/위아래). */
+    const val CARD_PAD_X_DP = 18
+    const val CARD_PAD_Y_DP = 16
+
+    /** 카드 사이 간격 dp. */
+    const val CARD_GAP_DP = 14
+
+    /** 화면 전체 좌우 여백 dp. */
+    const val SCREEN_PAD_DP = 16
+
+    /** 카드 배경(거의 흰색 톤의 라이트 카드). */
+    val CARD_BG: Int = 0xFFFFFFFF.toInt()
+
+    /** 카드 테두리(아주 옅은 회색). */
+    val CARD_STROKE: Int = 0xFFE3E8F2.toInt()
+
+    /** 화면 배경(아주 옅은 블루그레이). */
+    val SCREEN_BG: Int = 0xFFF3F5FA.toInt()
+
+    /** 카드 제목 색. */
+    val TITLE: Int = 0xFF1B1F2A.toInt()
+
+    /** 카드 설명·보조 글자 색. */
+    val SUBTITLE: Int = 0xFF5A6376.toInt()
+
+    /** 강조 글자(링크·상태) 색. */
+    val ACCENT: Int = 0xFF2E6BE6.toInt()
+
+    // 글자 크기(sp)
+    const val HERO_TITLE_SP = 21f
+    const val HERO_SUB_SP = 12.5f
+    const val CARD_TITLE_SP = 14.5f
+    const val CARD_BODY_SP = 13f
+    const val CAPTION_SP = 11.5f
+
+    /** 상태 점 지름 dp. */
+    const val STATUS_DOT_DP = 9
+
+    /** 기본 버튼 높이 dp(누르기 편한 크기). */
+    const val BUTTON_HEIGHT_DP = 46
+
+    /** 배경 위 카드 글자 명암비(월등히 읽히는지 확인용). */
+    fun contrast(a: Int, b: Int): Double = BlockOverlayStyle.contrastRatio(a, b)
+}
