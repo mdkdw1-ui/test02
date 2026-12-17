@@ -153,7 +153,7 @@ class CaptureService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         // startForeground를 마친 뒤에야 화면 공유 객체를 만듭니다(Android 14+ 순서 규칙).
-        // 새 세션이면 이전 캡처 자원을 비웁니다.
+        // 새 토큰이 있으면 새 세션을 만들고, 없으면(설정 갱신·서비스 재호출) 살아 있는 세션을 그대로 씁니다.
         val resultCode = intent?.getIntExtra("resultCode", 0) ?: 0
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra("resultData", Intent::class.java)
@@ -161,39 +161,66 @@ class CaptureService : Service() {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra("resultData")
         }
-        if (resultCode != 0 && resultData != null) {
-            releaseDisplay()
+        val hasNewToken = resultCode != 0 && resultData != null
+        var sessionCreated = false
+        if (hasNewToken) {
+            val previous = ProjectionHolder.projection
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
                 as MediaProjectionManager
-            ProjectionHolder.projection = projectionManager
-                .getMediaProjection(resultCode, resultData).also { projection ->
-                    projection.registerCallback(object : MediaProjection.Callback() {
+            val created = runCatching {
+                projectionManager.getMediaProjection(resultCode, resultData!!)
+            }.getOrNull()
+            if (created != null) {
+                sessionCreated = true
+                releaseDisplay()
+                ProjectionHolder.projection = created
+                runCatching {
+                    created.registerCallback(object : MediaProjection.Callback() {
                         override fun onStop() {
-                            onProjectionStopped()
+                            onProjectionStopped(created)
                         }
                     }, mainHandler)
                 }
-            hasFingerprint = false
-            cachedBlocks = null
-            cachedText = null
+                // 이전 세션 정리는 새 세션을 붙인 뒤에 합니다. 이전 콜백은 identity 검사로 무시됩니다.
+                if (previous != null && previous !== created) {
+                    runCatching { previous.stop() }
+                }
+                hasFingerprint = false
+                cachedBlocks = null
+                cachedText = null
+            }
+        }
+
+        if (!CaptureSessionPolicy.canKeepService(ProjectionHolder.projection != null, sessionCreated)) {
+            // 화면 공유 토큰 없이(시스템 재시작 등) 깨어난 서비스는 캡처할 수 없으므로 정리합니다.
+            isRunning = false
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         ProjectionHolder.config = TranslationConfigStore.load(
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         )
+        if (intent?.action == ACTION_REFRESH) {
+            floatButton?.visibility = View.VISIBLE
+        }
         if (floatButton == null) showFloatButton()
         Translator.preload()
-        return START_STICKY
+        isRunning = true
+        return START_NOT_STICKY
     }
 
-    private fun onProjectionStopped() {
+    private fun onProjectionStopped(stopped: MediaProjection) {
+        // 이전 세션의 늦은 콜백이 새 세션을 지우지 않도록 합니다.
+        if (CaptureSessionPolicy.isStaleCallback(ProjectionHolder.projection, stopped)) return
         if (exiting) return
         ProjectionHolder.projection = null
         releaseDisplay()
         mainHandler.post {
             if (exiting) return@post
             floatButton?.visibility = View.VISIBLE
-            showStatus("화면 공유가 끝났습니다. 앱에서 다시 허용해 주세요.", autoHideMs = 4_000)
+            showStatus("화면 공유가 끝났습니다. 번역 버튼을 누르면 다시 허용할 수 있습니다.", autoHideMs = 4_000)
         }
     }
 
@@ -292,6 +319,11 @@ class CaptureService : Service() {
             removeMenu()
             return
         }
+        if (ProjectionHolder.projection == null) {
+            // 화면 공유 세션이 없으면(프로세스 재시작 등) 안내만 하지 않고 MainActivity 권한 요청으로 연결합니다.
+            requestProjectionFromUser()
+            return
+        }
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xEE222222.toInt())
@@ -348,6 +380,26 @@ class CaptureService : Service() {
             menuView = menu
         } catch (_: RuntimeException) {
             menuView = null
+        }
+    }
+
+    /**
+     * 화면 공유 세션이 없을 때 MainActivity 를 열어 자연스럽게 OS 권한 요청 흐름으로 이어 줍니다.
+     * (Android 정책상 프로세스가 새로 시작되면 새 토큰이 꼭 필요합니다.)
+     */
+    private fun requestProjectionFromUser() {
+        showStatus("화면 공유를 허용해 주세요", autoHideMs = 2_500)
+        runCatching {
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+                    putExtra(MainActivity.EXTRA_REQUEST_CAPTURE, true)
+                }
+            )
         }
     }
 
@@ -517,15 +569,22 @@ class CaptureService : Service() {
         val density = if (metrics.densityDpi > 0) metrics.densityDpi else resources.configuration.densityDpi
 
         val existing = imageReader
-        if (existing != null) {
-            if (width != captureWidth || height != captureHeight) {
-                // 화면을 돌렸습니다. 가상 디스플레이를 새 크기로 바꿉니다.
+        if (existing != null && virtualDisplay != null) {
+            if (CaptureSessionPolicy.needsResize(
+                    captureWidth, captureHeight, captureDensity, width, height, density
+                )
+            ) {
+                // 화면을 돌렸거나 밀도가 바뀌었습니다. 가상 디스플레이를 새 크기로 바꿉니다.
                 // 프레임 버퍼는 처음 만든 크기로 남으므로, 실제 이미지 크기가 화면
                 // 크기와 다르면 handleFrame에서 화면 크기로 다시 늘려 맞춥니다.
-                runCatching { virtualDisplay?.resize(width, height, density) }
-                captureWidth = width
-                captureHeight = height
-                captureDensity = density
+                val resized = runCatching {
+                    virtualDisplay?.resize(width, height, density)
+                }.isSuccess
+                if (resized) {
+                    captureWidth = width
+                    captureHeight = height
+                    captureDensity = density
+                }
             }
             return existing
         }
@@ -545,7 +604,12 @@ class CaptureService : Service() {
             reader
         } catch (e: Exception) {
             reader.close()
-            ProjectionHolder.projection = null
+            // 일시적인 생성 실패로 세션을 지우지 않습니다(기존 코드는 여기서 projection 을 null 로 지워
+            // 다음 번역 때 OS 권한을 다시 요구했습니다). 진짜 종료는 MediaProjection.Callback.onStop 이 받습니다.
+            virtualDisplay = null
+            captureWidth = 0
+            captureHeight = 0
+            captureDensity = 0
             null
         }
     }
@@ -558,6 +622,7 @@ class CaptureService : Service() {
         imageReader = null
         captureWidth = 0
         captureHeight = 0
+        captureDensity = 0
     }
 
     /**
@@ -629,7 +694,7 @@ class CaptureService : Service() {
         blockMode = false
         if (capturing) return
         if (ProjectionHolder.projection == null) {
-            showResult("앱에서 화면 공유를 먼저 허용해 주세요.")
+            requestProjectionFromUser()
             return
         }
         capturing = true
@@ -645,7 +710,11 @@ class CaptureService : Service() {
             if (reader == null) {
                 capturing = false
                 restoreChromeAfterCapture()
-                showResult("화면 공유가 끝났습니다. 앱에서 다시 허용해 주세요.")
+                if (ProjectionHolder.projection == null) {
+                    requestProjectionFromUser()
+                } else {
+                    showResult("화면 캡처를 시작하지 못했습니다. 다시 시도해 주세요.")
+                }
                 return@postDelayed
             }
             FrameWaiter(reader, captureHandler, FRAME_TIMEOUT_MS) { image ->
@@ -1154,12 +1223,14 @@ class CaptureService : Service() {
         releaseDisplay()
         runCatching { ProjectionHolder.projection?.stop() }
         ProjectionHolder.projection = null
+        isRunning = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
     override fun onDestroy() {
         exiting = true
+        isRunning = false
         capturing = false
         stopMotionWatch()
         mainHandler.removeCallbacksAndMessages(null)
@@ -1180,13 +1251,20 @@ class CaptureService : Service() {
         super.onDestroy()
     }
 
-    private companion object {
+    companion object {
+        /** 화면 번역 서비스가 살아 있는지(MainActivity 가 세션 유지 판단에 씁니다). */
+        @Volatile
+        var isRunning: Boolean = false
+
+        /** 화면 공유 권한 없이 서비스만 다시 깨워 플로팅 버튼·설정을 반영할 때 쓰는 액션. */
+        const val ACTION_REFRESH = "com.dsa.test02.ACTION_REFRESH"
+
         /** 오버레이를 숨긴 뒤 합성기가 새 프레임을 만들 시간(overlay-translator 기준 80ms). */
-        const val CHROME_SETTLE_MS = 80L
-        const val FRAME_TIMEOUT_MS = 1_500L
-        const val BLOCK_RENDER_INTERVAL_MS = 100L
-        const val ACTION_STOP = "com.dsa.test02.ACTION_STOP"
-        const val MOTION_POLL_MS = 220L
-        const val MOTION_MASK_PAD_PX = 8
+        private const val CHROME_SETTLE_MS = 80L
+        private const val FRAME_TIMEOUT_MS = 1_500L
+        private const val BLOCK_RENDER_INTERVAL_MS = 100L
+        private const val ACTION_STOP = "com.dsa.test02.ACTION_STOP"
+        private const val MOTION_POLL_MS = 220L
+        private const val MOTION_MASK_PAD_PX = 8
     }
 }

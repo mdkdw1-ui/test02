@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -44,11 +46,18 @@ class MainActivity : Activity() {
     // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
     // 2=화면 공유를 이미 요청함(허용/거부 후 다시 자동으로 묻지 않음)
     private var permissionStage = 0
+    // 서비스(플로팅 버튼)가 보낸 "권한 요청으로 연결" 신호
+    private var pendingCaptureRequest = false
+    // 제공자 Spinner 의 초기 선택 콜백과 실제 사용자 변경을 구분하기 위한 값
+    private var lastAiProvider = AiTranslation.PROVIDER_OPENAI
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         val config = TranslationConfigStore.load(prefs)
+        lastAiProvider = AiTranslation.normalizeProvider(config.aiProvider)
+        pendingCaptureRequest =
+            intent?.getBooleanExtra(EXTRA_REQUEST_CAPTURE, false) == true
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
@@ -112,15 +121,40 @@ class MainActivity : Activity() {
         )
         content.addView(aiProviderSpinner)
         aiEndpointView = EditText(this).apply {
-            hint = "주소 (비우면 기본값: OpenAI 또는 Gemini)"
+            hint = "주소 (제공자를 고르면 기본값 자동 입력)"
             setText(config.aiEndpoint)
         }
         content.addView(aiEndpointView)
         aiModelView = EditText(this).apply {
-            hint = "모델 (비우면 기본값)"
+            hint = "모델 (제공자를 고르면 기본값 자동 입력)"
             setText(config.aiModel)
         }
         content.addView(aiModelView)
+        aiProviderSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selected = AiProviders.all.getOrElse(position) { AiTranslation.PROVIDER_OPENAI }
+                if (selected == lastAiProvider) return
+                lastAiProvider = selected
+                // 기존 값이 비어 있거나 이전 프리셋 기본값이었을 때만 새 프리셋 기본값으로 바꿉니다.
+                // 사용자가 직접 입력한 주소·모델은 그대로 둡니다.
+                val endpoint = AiProviders.endpointForSwitch(selected, aiEndpointView.text.toString())
+                val model = AiProviders.modelForSwitch(selected, aiModelView.text.toString())
+                aiEndpointView.setText(endpoint)
+                aiModelView.setText(model)
+                aiEndpointView.setSelection(aiEndpointView.text.length)
+                aiModelView.setSelection(aiModelView.text.length)
+                // 제공자를 고르면 번역 엔진도 AI 로 맞춰 바로 그 제공자를 쓰게 합니다.
+                val aiIndex = TranslationEngines.all.indexOf(TranslationEngines.AI)
+                if (aiIndex >= 0 && engineSpinner.selectedItemPosition != aiIndex) {
+                    engineSpinner.setSelection(aiIndex)
+                }
+                persistConfig()
+                resultView.text = "${AiTranslation.displayName(selected)} 프리셋을 적용했습니다." +
+                    " 주소·모델을 자동으로 채웠습니다(직접 고친 값은 유지)."
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
         aiKeyView = EditText(this).apply {
             hint = "API 키 (없으면 여기서 무시하고 Edge 무료 번역 사용)"
             setText(config.aiKey)
@@ -144,6 +178,11 @@ class MainActivity : Activity() {
             setTextColor(0xFF555555.toInt())
         }
         content.addView(modelView)
+
+        content.addView(Button(this).apply {
+            text = "설정 저장"
+            setOnClickListener { applySettings() }
+        })
 
         content.addView(Button(this).apply {
             text = "번역 엔진 확인"
@@ -225,6 +264,22 @@ class MainActivity : Activity() {
         return config
     }
 
+    /** 화면 공유 세션이 살아 있는지(MediaProjection 객체 + 서비스 실행 중). */
+    private fun hasActiveSession(): Boolean = !CaptureSessionPolicy.needsPermission(
+        ProjectionHolder.projection != null,
+        CaptureService.isRunning
+    )
+
+    /** 설정을 저장만 합니다. 화면 공유 세션은 건드리지 않고 유지합니다. */
+    private fun applySettings() {
+        persistConfig()
+        resultView.text = if (hasActiveSession()) {
+            "설정을 저장했습니다. 화면 공유는 그대로 유지됩니다."
+        } else {
+            "설정을 저장했습니다."
+        }
+    }
+
     private fun checkPermissionsOnLaunch() {
         if (permissionStage != 0) return
         if (!Settings.canDrawOverlays(this)) {
@@ -236,10 +291,25 @@ class MainActivity : Activity() {
                     Uri.parse("package:$packageName")
                 )
             )
-        } else if (ProjectionHolder.projection == null) {
+        } else if (hasActiveSession()) {
+            // 이미 허용한 화면 공유가 살아 있으면 권한 창을 다시 띄우지 않습니다.
+            pendingCaptureRequest = false
+            permissionStage = 2
+            resultView.text = "화면 공유가 유지되고 있습니다. 플로팅 버튼을 눌러 번역하세요."
+        } else {
             permissionStage = 2
             resultView.text = "화면 공유를 허용하면 플로팅 버튼이 뜹니다."
             requestCapture()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_CAPTURE, false) == true) {
+            pendingCaptureRequest = true
+            permissionStage = 0
+            handler.postDelayed({ checkPermissionsOnLaunch() }, 250)
         }
     }
 
@@ -248,7 +318,7 @@ class MainActivity : Activity() {
         // 다른 앱 위에 표시 권한 화면에서 돌아온 경우에만 다음 권한(화면 공유)으로
         // 이어갑니다. 화면 공유를 거부한 뒤 돌아올 때 다시 묻지 않습니다.
         if (permissionStage == 1 && Settings.canDrawOverlays(this) &&
-            ProjectionHolder.projection == null && ::resultView.isInitialized
+            !hasActiveSession() && ::resultView.isInitialized
         ) {
             permissionStage = 2
             handler.postDelayed({ requestCapture() }, 400)
@@ -263,15 +333,30 @@ class MainActivity : Activity() {
             return
         }
         persistConfig()
+        if (hasActiveSession()) {
+            // 시작 때 한 번 허용한 화면 공유를 그대로 재사용합니다. OS 권한 창을 다시 띄우지 않습니다.
+            permissionStage = 2
+            pendingCaptureRequest = false
+            runCatching {
+                startService(
+                    Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_REFRESH)
+                )
+            }
+            resultView.text = "화면 공유가 이미 진행 중입니다. 플로팅 버튼을 눌러 번역하세요."
+            moveTaskToBack(true)
+            return
+        }
+        pendingCaptureRequest = false
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
             as android.media.projection.MediaProjectionManager
-        startActivityForResult(manager.createScreenCaptureIntent(), 1001)
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 1001 || resultCode != RESULT_OK || data == null) {
-            resultView.text = "화면 공유가 허용되지 않았습니다."
+        if (requestCode != REQUEST_CAPTURE) return
+        if (resultCode != RESULT_OK || data == null) {
+            if (!hasActiveSession()) resultView.text = "화면 공유가 허용되지 않았습니다."
             return
         }
         // Android 14+에서는 mediaProjection 타입 포그라운드 서비스를 먼저
@@ -291,6 +376,11 @@ class MainActivity : Activity() {
         }
         resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분/원문 위치 번역을 고르세요."
         moveTaskToBack(true)
+    }
+
+    companion object {
+        const val REQUEST_CAPTURE = 1001
+        const val EXTRA_REQUEST_CAPTURE = "com.dsa.test02.EXTRA_REQUEST_CAPTURE"
     }
 
     /** 현재 선택한 언어·엔진으로 짧은 문장을 번역해 동작을 확인합니다. */
