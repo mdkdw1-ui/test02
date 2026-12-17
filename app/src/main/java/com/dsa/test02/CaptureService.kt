@@ -94,6 +94,8 @@ class CaptureService : Service() {
     private var cachedBlockMode = false
     private var cachedBlocks: List<TranslatedBlock>? = null
     private var cachedText: String? = null
+    private var pendingBlockRender: List<TranslatedBlock>? = null
+    private var blockRenderQueued = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -527,6 +529,8 @@ class CaptureService : Service() {
     // ------------------------------------------------------------- capture
 
     private fun capture(region: Rect?, force: Boolean = false) {
+        val blockRequest = blockMode
+        blockMode = false
         if (capturing) return
         if (ProjectionHolder.projection == null) {
             showResult("앱에서 화면 공유를 먼저 허용해 주세요.")
@@ -538,8 +542,6 @@ class CaptureService : Service() {
             getSharedPreferences("tr_prefs", MODE_PRIVATE).getString("endpoint", "").orEmpty()
         }
         ProjectionHolder.endpoint = endpoint
-        val blockRequest = blockMode
-        blockMode = false
         hideChromeForCapture()
 
         mainHandler.postDelayed({
@@ -683,11 +685,12 @@ class CaptureService : Service() {
                     shifted,
                     endpoint,
                     onUpdate = { blocks, _ ->
-                        if (blocks.isNotEmpty()) mainHandler.post { showBlocks(blocks) }
+                        if (blocks.isNotEmpty()) scheduleBlocks(blocks)
                     },
                     onDone = { blocks, failures, translateMs ->
                         cachedBlocks = blocks
                         capturing = false
+                        pendingBlockRender = null
                         mainHandler.post {
                             if (blocks.isEmpty()) {
                                 showResult(if (failures > 0) "번역 서버 연결 실패" else "글자를 찾지 못했습니다.")
@@ -765,8 +768,26 @@ class CaptureService : Service() {
     // ------------------------------------------------------- block overlay
 
     private fun clearBlocks() {
+        pendingBlockRender = null
         removeOverlay(blockOverlay)
         blockOverlay = null
+    }
+
+    /**
+     * 번역이 블록마다 도착할 때마다 화면을 다시 그리면 메인 스레드가 막힐 수 있어,
+     * [BLOCK_RENDER_INTERVAL_MS] 간격으로 가장 최근 결과만 그립니다
+     * (overlay-translator의 프레임 병합과 같은 방식).
+     */
+    private fun scheduleBlocks(blocks: List<TranslatedBlock>) {
+        pendingBlockRender = blocks
+        if (blockRenderQueued) return
+        blockRenderQueued = true
+        mainHandler.postDelayed({
+            blockRenderQueued = false
+            val latest = pendingBlockRender
+            pendingBlockRender = null
+            if (latest != null) showBlocks(latest)
+        }, BLOCK_RENDER_INTERVAL_MS)
     }
 
     private fun showBlocks(blocks: List<TranslatedBlock>) {
@@ -950,5 +971,6 @@ class CaptureService : Service() {
         /** 오버레이를 숨긴 뒤 합성기가 새 프레임을 만들 시간(overlay-translator 기준 80ms). */
         const val CHROME_SETTLE_MS = 80L
         const val FRAME_TIMEOUT_MS = 1_500L
+        const val BLOCK_RENDER_INTERVAL_MS = 100L
     }
 }
