@@ -136,21 +136,16 @@ class MainActivity : Activity() {
             resultView.text = "화면 공유가 허용되지 않았습니다."
             return
         }
-        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
-            as MediaProjectionManager
-        // Android 14+에서는 화면 공유 객체를 먼저 만든 뒤 서비스를
-        // 시작해야 플로팅 버튼이 뜹니다.
-        projection = manager.getMediaProjection(resultCode, data).also { proj ->
-            proj.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    virtualDisplay?.release()
-                    virtualDisplay = null
-                }
-            }, handler)
-        }
-        ProjectionHolder.projection = projection
+        // Android 14+에서는 mediaProjection 타입 포그라운드 서비스를
+        // 먼저 시작(startForeground)한 뒤에 getMediaProjection을 불러야
+        // 합니다. 순서가 반대면 SecurityException으로 죽어 플로팅
+        // 버튼이 뜨지 않습니다. 그래서 결과 코드와 데이터를 서비스에
+        // 넘기고, 서비스가 startForeground 후 객체를 만듭니다.
         ProjectionHolder.endpoint = endpointView.text.toString().trim()
-        val serviceIntent = Intent(this, CaptureService::class.java)
+        val serviceIntent = Intent(this, CaptureService::class.java).apply {
+            putExtra("resultCode", resultCode)
+            putExtra("resultData", data)
+        }
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(serviceIntent)
         } else {

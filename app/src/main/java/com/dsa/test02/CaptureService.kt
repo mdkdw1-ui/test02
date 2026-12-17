@@ -18,6 +18,8 @@ import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -69,6 +71,33 @@ class CaptureService : Service() {
             startForeground(1, notification)
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        // startForeground를 마친 뒤에야 화면 공유 객체를 만듭니다
+        // (Android 14+ 순서 규칙). 새 세션이면 이전 캡처 자원을 비웁니다.
+        val resultCode = intent?.getIntExtra("resultCode", 0) ?: 0
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra("resultData", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("resultData")
+        }
+        if (resultCode != 0 && resultData != null) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            runCatching { imageReader?.close() }
+            imageReader = null
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                as MediaProjectionManager
+            ProjectionHolder.projection = manager
+                .getMediaProjection(resultCode, resultData).also { proj ->
+                    proj.registerCallback(object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            runCatching { virtualDisplay?.release() }
+                            virtualDisplay = null
+                            ProjectionHolder.projection = null
+                        }
+                    }, handler)
+                }
+        }
         if (floatButton == null) showFloatButton()
         return START_STICKY
     }
@@ -118,7 +147,7 @@ class CaptureService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (abs(event.rawX - downX) > 12 || abs(event.rawY - downY) > 12) {
-                        params.x = startX - (event.rawX - downX).toInt()
+                        params.x = startX + (event.rawX - downX).toInt()
                         params.y = startY + (event.rawY - downY).toInt()
                         runCatching { windowManager.updateViewLayout(button, params) }
                         true
