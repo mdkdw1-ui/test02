@@ -136,14 +136,10 @@ class MainActivity : Activity() {
             resultView.text = "화면 공유가 허용되지 않았습니다."
             return
         }
-        val serviceIntent = Intent(this, CaptureService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
-        }
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
             as MediaProjectionManager
+        // Android 14+에서는 화면 공유 객체를 먼저 만든 뒤 서비스를
+        // 시작해야 플로팅 버튼이 뜹니다.
         projection = manager.getMediaProjection(resultCode, data).also { proj ->
             proj.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -154,6 +150,12 @@ class MainActivity : Activity() {
         }
         ProjectionHolder.projection = projection
         ProjectionHolder.endpoint = endpointView.text.toString().trim()
+        val serviceIntent = Intent(this, CaptureService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
         resultView.text = "플로팅 버튼이 떴습니다. 눌러서 전체/부분 번역을 고르세요."
         moveTaskToBack(true)
     }

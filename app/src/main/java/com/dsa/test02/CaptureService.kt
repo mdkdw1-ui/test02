@@ -101,7 +101,7 @@ class CaptureService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
+            gravity = Gravity.TOP or Gravity.START
             x = 24
             y = 300
         }
@@ -130,8 +130,12 @@ class CaptureService : Service() {
         try {
             windowManager.addView(button, params)
             floatButton = button
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             floatButton = null
+            android.widget.Toast.makeText(
+                this, "플로팅 버튼 실패: ${e.message}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
         }
     }
 
