@@ -12,6 +12,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.widget.FrameLayout
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -105,7 +106,7 @@ class MainActivity : Activity() {
             LanguageCatalog.sourceCodes.indexOf(config.sourceLang)
         )
         sourceSpinner.onItemSelectedListener = persistOnSelect()
-        langCard.addView(sourceSpinner)
+        langCard.addView(spinnerBox(sourceSpinner))
         langCard.addView(fieldLabel("번역할 언어"))
         targetSpinner = buildSpinner(
             LanguageCatalog.targetCodes,
@@ -113,7 +114,7 @@ class MainActivity : Activity() {
             LanguageCatalog.targetCodes.indexOf(config.targetLang)
         )
         targetSpinner.onItemSelectedListener = persistOnSelect()
-        langCard.addView(targetSpinner)
+        langCard.addView(spinnerBox(targetSpinner))
 
         // ------------------------------------------------------------ 엔진
         val engineCard = addCard(
@@ -134,7 +135,7 @@ class MainActivity : Activity() {
 
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-        engineCard.addView(engineSpinner)
+        engineCard.addView(spinnerBox(engineSpinner))
         val engineNote = TextView(this).apply {
             text = "Edge 무료는 중국 망에서도 접속되며 여러 줄을 한 요청으로 묶어 번역합니다."
             textSize = SettingsLayoutSpec.CAPTION_SP
@@ -154,7 +155,7 @@ class MainActivity : Activity() {
             { AiTranslation.displayName(it) },
             AiProviders.all.indexOf(AiTranslation.normalizeProvider(config.aiProvider))
         )
-        aiCard.addView(aiProviderSpinner)
+        aiCard.addView(spinnerBox(aiProviderSpinner))
         aiEndpointView = textField("주소 (제공자를 고르면 기본값 자동 입력)", config.aiEndpoint)
         aiCard.addView(aiEndpointView)
         aiModelView = textField("모델 (제공자를 고르면 기본값 자동 입력)", config.aiModel)
@@ -529,14 +530,46 @@ class MainActivity : Activity() {
                 setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
             }
             setSelection(selection.coerceIn(0, (items.size - 1).coerceAtLeast(0)))
+            // 배경·테두리는 [spinnerBox] 가 그립니다(드롭다운 표시 ▾ 포함).
+            background = null
+            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
+        }
+
+    /** 스피너를 둥근 상자에 넣고 오른쪽에 ▾ 를 붙여, 눌러서 고르는 칸임을 보이게 합니다. */
+    private fun spinnerBox(spinner: Spinner): View {
+        val box = FrameLayout(this).apply {
             background = roundedBackground(
                 0xFFF6F8FC.toInt(),
                 dp(12f),
                 SettingsLayoutSpec.CARD_STROKE,
                 dp(1f)
             )
-            setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpInt(4f) }
         }
+        box.addView(
+            spinner,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dpInt(26f) }
+        )
+        box.addView(
+            TextView(this).apply {
+                text = "\u25BE"
+                textSize = 14f
+                setTextColor(SettingsLayoutSpec.SUBTITLE)
+            },
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            ).apply { rightMargin = dpInt(12f) }
+        )
+        return box
+    }
 
     // ------------------------------------------------------------ 설정 값
 

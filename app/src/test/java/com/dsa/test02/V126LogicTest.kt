@@ -422,6 +422,13 @@ class V126LogicTest {
     }
 
     @Test
+    fun cardTapCopyIsOptInSoScrollingStillWorks() {
+        // 카드 위 터치 창은 그 자리에서 시작한 스크롤을 먹으므로, 기본은 꼬야 v1.25의 터치 통과가 유지됩니다.
+        assertFalse(CaptureService.DEFAULT_CARD_TAP)
+        assertTrue(BlockTapSpec.MAX_LAYERS <= 32)
+    }
+
+    @Test
     fun copyMessageNamesWhatWasCopied() {
         assertEquals("번역문을 복사했습니다 · 3줄", BlockTapSpec.copyMessage(true, 3, false))
         assertEquals("원문을 복사했습니다 · 3줄", BlockTapSpec.copyMessage(true, 3, true))

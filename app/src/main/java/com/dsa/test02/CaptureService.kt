@@ -211,7 +211,7 @@ class CaptureService : Service() {
         }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         cardTapEnabled = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
-            .getBoolean(KEY_CARD_TAP, true)
+            .getBoolean(KEY_CARD_TAP, DEFAULT_CARD_TAP)
         registerDisplayListener()
         val geometry = physicalDisplaySize()
         lastGeometryWidth = geometry.x
@@ -2402,6 +2402,15 @@ class CaptureService : Service() {
 
         /** v1.26: 카드 탭 복사 켜짐/꺼짐 키. */
         const val KEY_CARD_TAP = "card_tap_copy"
+
+        /**
+         * 카드 탭 복사 기본값.
+         *
+         * 카드마다 투명 터치 창을 얹으면 그 자리에서 시작한 **스크롤·탭이 그 창에 먹힙니다**
+         * (v1.25까지는 번역 상자가 터치를 통과시켜 아래 앱을 그대로 조작할 수 있었습니다).
+         * 그래서 기본은 꺼 두고, 메뉴의 `카드 복사` 칩으로 켰을 때만 동작하게 합니다.
+         */
+        const val DEFAULT_CARD_TAP = false
 
         /** 최근 번역 기록 창에 한 번에 보여 줄 줄 수. */
         private const val MAX_HISTORY_ROWS = 8
