@@ -1,11 +1,10 @@
 package com.dsa.test02
 
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 
@@ -14,17 +13,20 @@ import java.util.zip.GZIPInputStream
  *
  * - 요청마다 스레드를 새로 만들지 않고 고정 크기 풀(4개)을 재사용합니다.
  * - 연결을 매번 새로 열던 것을 없애고 gzip 응답을 받아 전송량을 줄입니다.
- * - 같은 문자열은 캐시에서 바로 돌려주고, 한 번에 여러 블록을 병렬로 번역합니다.
+ * - 같은 문자열은 캐시에서 바로 돌려주고, 한 번에 여러 블록을 번역합니다.
  * - 결과가 들어오는 대로 콜백해 첫 번역문이 빨리 화면에 뜨게 합니다.
  *
  * 번역 엔진([TranslationConfig.engine]):
- * - `auto`: ML Kit 로컬 번역 우선. 모델이 없으면 온라인(사용자 서버 또는 MyMemory)으로
- *   폴백하고, 백그라운드에서 로컬 모델 다운로드를 한 번 시도합니다.
+ * - `auto`(기본): ML Kit 로컬 번역 우선. 모델이 없으면 **Microsoft Edge 무료 번역**
+ *   (키 불필요, 중국 망에서도 동작)으로, 그것도 실패하면 MyMemory로 폴백합니다.
+ *   백그라운드에서는 다음 번을 위해 로컬 모델 다운로드를 한 번 시도합니다.
+ * - `edge`: Microsoft Edge 무료 번역만(여러 블록을 한 요청에 묶음).
  * - `local`: ML Kit 온디바이스 번역(첫 사용 시 모델 다운로드, 이후 오프라인 가능).
- * - `mymemory`: MyMemory 무료 API.
- * - `baidu`: 바이두 번역 오픈플랫폼(APPID/키, 중국 망 접속 가능).
- * - `google`: Google 비공식 엔드포인트(overlay-translator의 GoogleTranslator 참고).
- * - `custom`: 사용자 서버(MyMemory 형식 `?q=..&langpair=..|..`).
+ * - `ai`: 무료 키로 쓰는 AI 번역(OpenAI 호환/Gemini). 키가 비면 자동으로 Edge로 넘어갑니다.
+ * - `mymemory` / `baidu` / `google` / `custom`: 해당 엔진 하나만 사용합니다.
+ *
+ * 여러 블록을 한 번에 넘길 때 [dispatch]는 배치를 지원하는 엔진(`auto`/`edge`/`ai`)에서
+ * 블록들을 **요청 한 번(JSON 배열)** 으로 묶어 보냅니다.
  */
 object TranslationClient {
     private const val MAX_PARALLEL = 4
@@ -59,9 +61,10 @@ object TranslationClient {
     }
 
     /**
-     * 여러 문자열을 병렬로 번역합니다. 콜백의 인덱스는 [texts]의 위치이고,
+     * 여러 문자열을 번역합니다. 콜백의 인덱스는 [texts]의 위치이고,
      * 같은 문자열은 한 번만 요청해 결과를 공유합니다. 콜백은 작업 스레드에서
      * 호출되므로 화면 갱신은 호출한 쪽에서 메인 스레드로 넘겨야 합니다.
+     * 모든 인덱스에 대해 정확히 한 번씩 콜백합니다(실패는 null).
      */
     fun dispatch(
         texts: List<String>,
@@ -72,6 +75,11 @@ object TranslationClient {
         texts.forEachIndexed { index, text ->
             val key = text.trim()
             if (key.isNotEmpty()) groups.getOrPut(key) { ArrayList() }.add(index)
+        }
+        if (groups.isEmpty()) return
+        if (supportsBatchDispatch(config.engine)) {
+            dispatchBatched(groups, config, onResult)
+            return
         }
         for ((text, indexes) in groups) {
             pool.execute {
@@ -85,8 +93,183 @@ object TranslationClient {
         cache.clear()
     }
 
+    private fun supportsBatchDispatch(engine: String): Boolean =
+        when (TranslationEngines.normalize(engine)) {
+            TranslationEngines.AUTO, TranslationEngines.EDGE, TranslationEngines.AI -> true
+            else -> false
+        }
+
+    // ------------------------------------------------------------ 배치 번역
+
+    /**
+     * 블록 여러 개를 한 요청으로 묶어 번역합니다.
+     * 캐시 → (자동일 때) 로컬 → 온라인 사슬(Edge 배치 → MyMemory 개별) 순서로
+     * 결과가 생기는 대로 콜백합니다.
+     */
+    private fun dispatchBatched(
+        groups: Map<String, List<Int>>,
+        config: TranslationConfig,
+        onResult: (index: Int, translated: String?) -> Unit
+    ) {
+        val unique = groups.keys.toList()
+        val deliver: (String, String?) -> Unit = { text, translated ->
+            val indexes = groups[text]
+            if (indexes != null) {
+                for (index in indexes) onResult(index, translated)
+            }
+        }
+        pool.execute {
+            val pending = ArrayList<String>()
+            for (text in unique) {
+                val hit = cached(text, config)
+                if (hit != null) deliver(text, hit) else pending.add(text)
+            }
+            if (pending.isEmpty()) return@execute
+
+            var remaining: List<String> = pending
+            if (TranslationEngines.usesLocalFirst(config.engine)) {
+                remaining = localBatch(remaining, config, deliver)
+            }
+            for (engine in TranslationEngines.onlineChain(config.engine)) {
+                if (remaining.isEmpty()) break
+                remaining = when (engine) {
+                    TranslationEngines.EDGE -> edgeBatch(remaining, config, deliver)
+                    TranslationEngines.AI -> perTextBatch(remaining, config, deliver) { text, source ->
+                        AiTranslator.translate(text, source, config.targetLang, config)
+                    }
+
+                    TranslationEngines.MYMEMORY -> perTextBatch(remaining, config, deliver) { text, source ->
+                        httpRequest(text, config, source, config.endpoint.trim())
+                    }
+
+                    TranslationEngines.GOOGLE -> perTextBatch(remaining, config, deliver) { text, source ->
+                        googleRequest(text, source, config.targetLang)
+                    }
+
+                    TranslationEngines.BAIDU -> perTextBatch(remaining, config, deliver) { text, source ->
+                        baiduRequest(
+                            text, source, config.targetLang,
+                            config.baiduAppId.trim(), config.baiduKey.trim()
+                        )
+                    }
+
+                    TranslationEngines.CUSTOM -> perTextBatch(remaining, config, deliver) { text, source ->
+                        httpRequest(text, config, source, config.endpoint.trim())
+                    }
+
+                    else -> remaining
+                }
+            }
+            for (text in remaining) deliver(text, null)
+        }
+    }
+
+    /** 로컬(ML Kit) 모델이 있는 줄만 번역하고, 나머지는 다음 단계로 넘깁니다. */
+    private fun localBatch(
+        texts: List<String>,
+        config: TranslationConfig,
+        deliver: (String, String?) -> Unit
+    ): List<String> {
+        val translations = poolMap(texts) { text ->
+            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            MlKitLocalTranslator.translate(
+                text, source, config.targetLang, allowDownload = false
+            )
+        }
+        val leftovers = ArrayList<String>()
+        texts.forEachIndexed { index, text ->
+            val translated = translations.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
+            if (translated == null) {
+                leftovers.add(text)
+            } else {
+                cache.put(key(text, config, LanguageCatalog.resolveSource(config.sourceLang, text)), translated)
+                deliver(text, translated)
+            }
+        }
+        if (leftovers.isNotEmpty()) {
+            val sample = leftovers.first()
+            MlKitLocalTranslator.requestBackgroundDownload(
+                LanguageCatalog.resolveSource(config.sourceLang, sample),
+                config.targetLang
+            )
+        }
+        return leftovers
+    }
+
+    /** Edge에 블록 묶음을 한 요청으로 보냅니다. 실패한 줄만 돌려줍니다. */
+    private fun edgeBatch(
+        texts: List<String>,
+        config: TranslationConfig,
+        deliver: (String, String?) -> Unit
+    ): List<String> {
+        val bySource = LinkedHashMap<String, MutableList<String>>()
+        val leftovers = ArrayList<String>()
+        for (text in texts) {
+            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            if (source == config.targetLang) {
+                cache.put(key(text, config, source), text)
+                deliver(text, text)
+            } else {
+                bySource.getOrPut(source) { ArrayList() }.add(text)
+            }
+        }
+        for ((source, group) in bySource) {
+            val translations = MicrosoftEdgeTranslator.translateBatch(group, source, config.targetLang)
+            group.forEachIndexed { index, text ->
+                val translated = translations.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
+                if (translated == null) {
+                    leftovers.add(text)
+                } else {
+                    cache.put(key(text, config, source), translated)
+                    deliver(text, translated)
+                }
+            }
+        }
+        return leftovers
+    }
+
+    /** 배치가 없는 엔진을 여러 줄에 병렬로 적용합니다. 실패한 줄만 돌려줍니다. */
+    private fun perTextBatch(
+        texts: List<String>,
+        config: TranslationConfig,
+        deliver: (String, String?) -> Unit,
+        fetcher: (String, String) -> String?
+    ): List<String> {
+        val jobs = ArrayList<Pair<String, String>>()
+        val leftovers = ArrayList<String>()
+        for (text in texts) {
+            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            if (source == config.targetLang) {
+                deliver(text, text)
+            } else {
+                jobs.add(text to source)
+            }
+        }
+        if (jobs.isEmpty()) return leftovers
+        val futures = jobs.map { (text, source) -> pool.submit(Callable { fetcher(text, source) }) }
+        jobs.forEachIndexed { index, job ->
+            val translated = runCatching { futures[index].get() }.getOrNull()
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            if (translated == null) {
+                leftovers.add(job.first)
+            } else {
+                cache.put(key(job.first, config, job.second), translated)
+                deliver(job.first, translated)
+            }
+        }
+        return leftovers
+    }
+
+    private fun poolMap(texts: List<String>, mapper: (String) -> String?): List<String?> {
+        if (texts.isEmpty()) return emptyList()
+        val futures = texts.map { text -> pool.submit(Callable { mapper(text) }) }
+        return futures.map { future -> runCatching { future.get() }.getOrNull() }
+    }
+
     private fun key(text: String, config: TranslationConfig, source: String): String =
         config.cacheKey() + "\u0000" + source + "\u0000" + text.trim()
+
+    // ------------------------------------------------------------ 단건 번역
 
     private fun request(text: String, config: TranslationConfig, source: String): String? {
         return when (TranslationEngines.normalize(config.engine)) {
@@ -101,18 +284,44 @@ object TranslationClient {
                     local
                 } else {
                     MlKitLocalTranslator.requestBackgroundDownload(source, config.targetLang)
-                    httpRequest(text, config, source, config.endpoint.trim())
+                    onlineRequest(text, config, source)
                 }
             }
 
-            TranslationEngines.MYMEMORY -> httpRequest(text, config, source, "")
-            TranslationEngines.CUSTOM -> httpRequest(text, config, source, config.endpoint.trim())
-            TranslationEngines.GOOGLE -> googleRequest(text, source, config.targetLang)
-            TranslationEngines.BAIDU -> baiduRequest(
-                text, source, config.targetLang, config.baiduAppId.trim(), config.baiduKey.trim()
-            )
-            else -> httpRequest(text, config, source, config.endpoint.trim())
+            else -> onlineRequest(text, config, source)
         }
+    }
+
+    /** 온라인 사슬([TranslationEngines.onlineChain])을 순서대로 시도합니다. */
+    private fun onlineRequest(text: String, config: TranslationConfig, source: String): String? {
+        for (engine in TranslationEngines.onlineChain(config.engine)) {
+            val translated = when (engine) {
+                TranslationEngines.EDGE ->
+                    MicrosoftEdgeTranslator.translate(text, source, config.targetLang)
+
+                TranslationEngines.AI ->
+                    AiTranslator.translate(text, source, config.targetLang, config)
+
+                TranslationEngines.MYMEMORY ->
+                    httpRequest(text, config, source, config.endpoint.trim())
+
+                TranslationEngines.CUSTOM ->
+                    httpRequest(text, config, source, config.endpoint.trim())
+
+                TranslationEngines.GOOGLE ->
+                    googleRequest(text, source, config.targetLang)
+
+                TranslationEngines.BAIDU ->
+                    baiduRequest(
+                        text, source, config.targetLang,
+                        config.baiduAppId.trim(), config.baiduKey.trim()
+                    )
+
+                else -> null
+            }
+            if (!translated.isNullOrBlank()) return translated
+        }
+        return null
     }
 
     // ------------------------------------------------------------ MyMemory / 사용자 서버
@@ -146,7 +355,7 @@ object TranslationClient {
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return null
         if (!trimmed.startsWith("{")) return trimmed
-        val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        val json = runCatching { org.json.JSONObject(trimmed) }.getOrNull() ?: return null
         val text = json.optJSONObject("responseData")?.optString("translatedText").orEmpty()
         if (text.isBlank()) return null
         if (text.contains("MYMEMORY WARNING", ignoreCase = true) ||
@@ -174,7 +383,7 @@ object TranslationClient {
             connection.setRequestProperty("Accept-Encoding", "gzip")
             connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) test02-screen-translator")
             if (connection.responseCode !in 200..299) return null
-            val root = JSONArray(readBody(connection))
+            val root = org.json.JSONArray(readBody(connection))
             val segments = root.optJSONArray(0) ?: return null
             val builder = StringBuilder()
             for (i in 0 until segments.length()) {
@@ -221,7 +430,7 @@ object TranslationClient {
             }
             connection.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
             if (connection.responseCode !in 200..299) return null
-            val json = JSONObject(readBody(connection))
+            val json = org.json.JSONObject(readBody(connection))
             if (json.has("error_code") && !json.isNull("error_code")) return null
             val results = json.optJSONArray("trans_result") ?: return null
             val builder = StringBuilder()

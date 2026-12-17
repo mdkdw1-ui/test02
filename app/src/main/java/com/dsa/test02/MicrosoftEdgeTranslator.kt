@@ -1,0 +1,114 @@
+package com.dsa.test02
+
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.GZIPInputStream
+
+/**
+ * 마이크로소프트 Edge 무료 번역 호출(키·결제 없음).
+ *
+ * 규칙은 [EdgeTranslation]에 모아 두고, 여기서는 HTTP만 다룹니다.
+ * - 여러 블록을 **한 요청(JSON 배열)** 으로 보내 왕복 횟수를 줄입니다.
+ * - 과다 요청(429)·서버 오류(5xx)는 잠깐 쉬었다 다시 보내고, 그래도 한 묶음이
+ *   통째로 실패하면 **반으로 쪼개 다시** 보내 한 줄 때문에 나머지가 날아가지 않게 합니다.
+ * - 4xx는 바로 포기해 호출 쪽이 MyMemory 같은 다음 엔진으로 넘어가게 합니다.
+ * - 결과는 입력과 같은 순서·같은 개수로 돌려주며, 실패한 자리는 null입니다.
+ */
+object MicrosoftEdgeTranslator {
+    private const val CONNECT_TIMEOUT_MS = 6_000
+    private const val READ_TIMEOUT_MS = 15_000
+    private const val MAX_ATTEMPTS = 3
+    private const val MAX_SPLIT_DEPTH = 2
+
+    /** 한 문자열 번역. 실패하면 null. */
+    fun translate(text: String, source: String, target: String): String? =
+        translateBatch(listOf(text), source, target).firstOrNull()
+
+    /** 여러 문자열을 배치로 번역합니다. 돌려주는 목록은 [texts]와 같은 길이·순서입니다. */
+    fun translateBatch(texts: List<String>, source: String, target: String): List<String?> {
+        val results = ArrayList<String?>(texts.size)
+        for (index in texts.indices) results.add(null)
+        if (texts.isEmpty()) return results
+        for (batch in EdgeTranslation.planBatches(texts)) {
+            val payload = batch.map { texts[it] }
+            val parsed = fetch(payload, source, target, depth = 0) ?: continue
+            batch.forEachIndexed { position, textIndex ->
+                results[textIndex] = parsed.getOrNull(position)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }
+        return results
+    }
+
+    /** 실패하면 반으로 쪼개 다시 시도합니다(깊이 제한). */
+    private fun fetch(
+        payload: List<String>,
+        source: String,
+        target: String,
+        depth: Int
+    ): List<String?>? {
+        val parsed = post(payload, source, target)
+        if (parsed != null) return parsed
+        if (payload.size <= 1 || depth >= MAX_SPLIT_DEPTH) return null
+        val out = ArrayList<String?>(payload.size)
+        for (half in EdgeTranslation.splitInHalf(payload)) {
+            val part = fetch(half, source, target, depth + 1)
+            if (part == null) {
+                for (index in half.indices) out.add(null)
+            } else {
+                out.addAll(part)
+            }
+        }
+        return out
+    }
+
+    private fun post(texts: List<String>, source: String, target: String): List<String?>? {
+        val body = EdgeTranslation.buildBody(texts)
+        val url = EdgeTranslation.buildUrl(EdgeTranslation.DEFAULT_ENDPOINT, source, target)
+        var attempt = 0
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            var connection: HttpURLConnection? = null
+            var retry = false
+            try {
+                connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("Accept", "*/*")
+                    // 이 헤더가 없으면 400 "Client Browser Version not supported".
+                    setRequestProperty("User-Agent", EdgeTranslation.USER_AGENT)
+                    setRequestProperty("Accept-Encoding", "gzip")
+                }
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val status = connection.responseCode
+                if (status in 200..299) {
+                    return EdgeTranslation.parseResponse(readBody(connection), texts.size)
+                }
+                if (!EdgeTranslation.shouldRetry(status)) return null
+                retry = true
+            } catch (e: Exception) {
+                // 연결 실패·시간 초과는 한 번 더 시도합니다.
+                retry = true
+            } finally {
+                runCatching { connection?.disconnect() }
+            }
+            if (!retry) return null
+            if (attempt < MAX_ATTEMPTS) {
+                runCatching { Thread.sleep(200L * attempt) }
+            }
+        }
+        return null
+    }
+
+    private fun readBody(connection: HttpURLConnection): String {
+        val stream: InputStream = connection.inputStream
+        return if (connection.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
+            GZIPInputStream(stream).bufferedReader().readText()
+        } else {
+            stream.bufferedReader().readText()
+        }
+    }
+}

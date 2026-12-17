@@ -29,6 +29,10 @@ class MainActivity : Activity() {
     private lateinit var endpointView: EditText
     private lateinit var baiduAppIdView: EditText
     private lateinit var baiduKeyView: EditText
+    private lateinit var aiProviderSpinner: Spinner
+    private lateinit var aiEndpointView: EditText
+    private lateinit var aiModelView: EditText
+    private lateinit var aiKeyView: EditText
     private lateinit var partialView: CheckBox
     private lateinit var testView: TextView
     private lateinit var modelView: TextView
@@ -52,7 +56,8 @@ class MainActivity : Activity() {
         content.addView(TextView(this).apply {
             text = "화면 글자 인식 + 자동 번역\n" +
                 "화면을 캡처해 글자를 읽고 선택한 언어로 번역합니다. OCR은 기기 안에서 처리되고, " +
-                "번역은 로컬(ML Kit) 우선으로 동작합니다."
+                "번역은 로컬(ML Kit) 우선, 모델이 없으면 Microsoft Edge 무료 번역(키·결제 없음, " +
+                "중국에서도 동작) → MyMemory 순서로 동작합니다."
             textSize = 16f
         })
 
@@ -98,6 +103,31 @@ class MainActivity : Activity() {
             setText(config.baiduKey)
         }
         content.addView(baiduKeyView)
+
+        content.addView(sectionLabel("AI 번역 (선택 · 무료 키만 넣으면 사용, 비우면 무료 엔진)"))
+        aiProviderSpinner = buildSpinner(
+            AiProviders.all,
+            { AiTranslation.displayName(it) },
+            AiProviders.all.indexOf(AiTranslation.normalizeProvider(config.aiProvider))
+        )
+        content.addView(aiProviderSpinner)
+        aiEndpointView = EditText(this).apply {
+            hint = "주소 (비우면 기본값: OpenAI 또는 Gemini)"
+            setText(config.aiEndpoint)
+        }
+        content.addView(aiEndpointView)
+        aiModelView = EditText(this).apply {
+            hint = "모델 (비우면 기본값)"
+            setText(config.aiModel)
+        }
+        content.addView(aiModelView)
+        aiKeyView = EditText(this).apply {
+            hint = "API 키 (없으면 여기서 무시하고 Edge 무료 번역 사용)"
+            setText(config.aiKey)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        content.addView(aiKeyView)
 
         partialView = CheckBox(this).apply {
             text = "부분 화면만 (가운데 영역)"
@@ -176,7 +206,13 @@ class MainActivity : Activity() {
             engine = engine,
             endpoint = endpointView.text.toString().trim(),
             baiduAppId = baiduAppIdView.text.toString().trim(),
-            baiduKey = baiduKeyView.text.toString().trim()
+            baiduKey = baiduKeyView.text.toString().trim(),
+            aiProvider = AiProviders.all.getOrElse(aiProviderSpinner.selectedItemPosition) {
+                AiTranslation.PROVIDER_OPENAI
+            },
+            aiEndpoint = aiEndpointView.text.toString().trim(),
+            aiModel = aiModelView.text.toString().trim(),
+            aiKey = aiKeyView.text.toString().trim()
         )
     }
 
@@ -267,10 +303,16 @@ class MainActivity : Activity() {
             val translated = TranslationClient.translate(sample, config)
             val elapsed = System.currentTimeMillis() - started
             handler.post {
+                val name = TranslationEngines.displayName(config.engine)
                 testView.text = if (translated == null) {
-                    "번역 실패 · ${TranslationEngines.displayName(config.engine)} (${elapsed}ms). 설정을 확인해 주세요."
+                    "번역 실패 · $name (${elapsed}ms). 설정을 확인해 주세요."
                 } else {
-                    "정상 · ${TranslationEngines.displayName(config.engine)} · $sample → $translated (${elapsed}ms)"
+                    val via = when (config.engine) {
+                        TranslationEngines.AUTO -> " · 로컬 모델이 없으면 Edge 무료"
+                        TranslationEngines.AI -> " · 키가 비면 Edge 무료"
+                        else -> ""
+                    }
+                    "정상 · $name$via · $sample → $translated (${elapsed}ms)"
                 }
             }
         }, "endpoint-check").start()
