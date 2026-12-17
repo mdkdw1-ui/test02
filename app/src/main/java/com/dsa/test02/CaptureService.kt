@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -47,6 +49,7 @@ class CaptureService : Service() {
     private var captureWidth = 0
     private var captureHeight = 0
     private val handler = Handler(Looper.getMainLooper())
+    private var lastRegion: Rect? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -283,6 +286,7 @@ class CaptureService : Service() {
     }
 
     private fun capture(region: Rect?, retry: Boolean = false) {
+        if (!retry) lastRegion = region
         if (ProjectionHolder.projection == null) {
             showResult("앱에서 화면 공유를 먼저 허용해 주세요.")
             return
@@ -348,6 +352,17 @@ class CaptureService : Service() {
                 this.text = text
                 setTextColor(Color.WHITE)
                 textSize = 16f
+            })
+            addView(Button(context).apply {
+                this.text = "다시 번역"
+                setOnClickListener { capture(lastRegion) }
+            })
+            addView(Button(context).apply {
+                this.text = "복사"
+                setOnClickListener {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("번역", text))
+                }
             })
             addView(Button(context).apply {
                 this.text = "닫기"
