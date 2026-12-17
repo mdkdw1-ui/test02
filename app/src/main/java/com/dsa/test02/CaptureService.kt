@@ -52,6 +52,8 @@ class CaptureService : Service() {
     private var captureHeight = 0
     private val handler = Handler(Looper.getMainLooper())
     private var lastRegion: Rect? = null
+    private var blockMode = false
+    private var blockViews = mutableListOf<View>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -184,6 +186,16 @@ class CaptureService : Service() {
             addView(Button(context).apply {
                 text = "부분 화면 번역 (영역 지정)"
                 setOnClickListener { removeMenu(); selectRegion() }
+            })
+            addView(Button(context).apply {
+                text = "원문 위치에 번역 표시"
+                setOnClickListener {
+                    removeMenu(); blockMode = true; capture(null)
+                }
+            })
+            addView(Button(context).apply {
+                text = "번역 상자 지우기"
+                setOnClickListener { removeMenu(); clearBlocks() }
             })
             addView(Button(context).apply {
                 text = "닫기"
@@ -328,6 +340,7 @@ class CaptureService : Service() {
         // 이전 번역 결과 패널이 캡처에 섞이지 않게 함께 숨깁니다.
         removeOverlay(resultView)
         resultView = null
+        clearBlocks()
         handler.postDelayed({
             val reader = ensureDisplay()
             if (reader == null) {
@@ -366,13 +379,63 @@ class CaptureService : Service() {
                     region.height().coerceIn(1, height - top)
                 )
             }
-            showResult("인식·번역 중...")
-            Translator.recognizeAndTranslate(
-                target, ProjectionHolder.endpoint
-            ) { text -> handler.post { showResult(text) } }
+            if (blockMode) {
+                blockMode = false
+                showResult("인식·번역 중...")
+                Translator.recognizeBlocks(
+                    target, ProjectionHolder.endpoint
+                ) { blocks ->
+                    handler.post {
+                        removeOverlay(resultView)
+                        resultView = null
+                        if (blocks.isEmpty()) {
+                            showResult("글자를 찾지 못했습니다.")
+                        } else {
+                            showBlocks(blocks)
+                        }
+                    }
+                }
+            } else {
+                showResult("인식·번역 중...")
+                Translator.recognizeAndTranslate(
+                    target, ProjectionHolder.endpoint
+                ) { text -> handler.post { showResult(text) } }
+            }
             // virtualDisplay와 imageReader는 다음 캡처에서 재사용하므로
             // 여기서 해제하지 않습니다.
         }, 450)
+    }
+
+    private fun clearBlocks() {
+        blockViews.forEach { removeOverlay(it) }
+        blockViews.clear()
+    }
+
+    private fun showBlocks(blocks: List<TranslatedBlock>) {
+        clearBlocks()
+        for (block in blocks) {
+            val view = TextView(this).apply {
+                text = block.translated
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xE6111111.toInt())
+                textSize = 13f
+                setPadding(6, 4, 6, 4)
+                setOnClickListener { clearBlocks() }
+            }
+            val params = overlayParams(
+                max(block.rect.width(), 120),
+                WindowManager.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = block.rect.left
+                y = block.rect.top
+            }
+            try {
+                windowManager.addView(view, params)
+                blockViews.add(view)
+            } catch (_: RuntimeException) {
+            }
+        }
     }
 
     private fun showResult(text: String) {
