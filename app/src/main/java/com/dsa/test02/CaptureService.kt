@@ -167,6 +167,13 @@ class CaptureService : Service() {
     private var cachedText: String? = null
     private var pendingBlockRender: List<TranslatedBlock>? = null
     private var blockRenderQueued = false
+    /** v1.32: debounce 중인 블록 렌더 콜백. 새 캡처가 시작되면 반드시 취소합니다. */
+    private val blockRenderRunnable = Runnable {
+        blockRenderQueued = false
+        val latest = pendingBlockRender
+        pendingBlockRender = null
+        if (latest != null) showBlocks(latest)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -347,6 +354,22 @@ class CaptureService : Service() {
         runCatching { windowManager.removeView(view) }
     }
 
+    /**
+     * v1.32: 창을 먼저 `INVISIBLE` 로 바꾼 뒤 `removeViewImmediate()` 로 즉시 뗍니다.
+     * `removeView()` 는 다음 트래버설까지 창이 화면 합성에 남을 수 있어, 캡처 프레임에
+     * 이전 번역 상자·결과 창이 찍혀 다시 번역되는 원인이 되었습니다.
+     */
+    private fun removeOverlayImmediate(view: View?) {
+        if (view == null || !::windowManager.isInitialized) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runCatching { windowManager.removeView(view) }
+            return
+        }
+        runCatching { view.visibility = View.INVISIBLE }
+        val removed = runCatching { windowManager.removeViewImmediate(view) }.isSuccess
+        if (!removed) runCatching { windowManager.removeView(view) }
+    }
+
     private fun bubbleState(): FloatingUiSpec.BubbleState = when {
         ProjectionHolder.projection == null -> FloatingUiSpec.BubbleState.IDLE
         capturing -> FloatingUiSpec.BubbleState.WORKING
@@ -507,13 +530,13 @@ class CaptureService : Service() {
         card.addView(toggleChipsRow())
         card.addView(menuDivider())
         card.addView(menuRow(MenuIconKind.FULL, "전체 화면 번역") {
-            removeMenu(); capture(null)
+            removeMenu(); capture(null, force = true)
         })
         card.addView(menuRow(MenuIconKind.AREA, "부분 화면 번역") {
             removeMenu(); selectRegion()
         })
         card.addView(menuRow(MenuIconKind.TEXT, "원문 위치에 표시") {
-            removeMenu(); blockMode = true; capture(null)
+            removeMenu(); blockMode = true; capture(null, force = true)
         })
         card.addView(menuRow(MenuIconKind.CLEAR, "번역 상자 지우기") {
             removeMenu(); clearBlocks()
@@ -799,7 +822,7 @@ class CaptureService : Service() {
     }
 
     private fun removeMenu() {
-        removeOverlay(menuView)
+        removeOverlayImmediate(menuView)
         menuView = null
         menuStateView = null
         floatButton?.menuOpen = false
@@ -850,7 +873,7 @@ class CaptureService : Service() {
     }
 
     private fun hideStatus() {
-        removeOverlay(statusView)
+        removeOverlayImmediate(statusView)
         statusView = null
     }
 
@@ -936,7 +959,7 @@ class CaptureService : Service() {
                     removeOverlay(this)
                     regionView = null
                     if (event.action == MotionEvent.ACTION_UP && rect.width() > 40 && rect.height() > 40) {
-                        capture(rect)
+                        capture(rect, force = true)
                     }
                 }
             }
@@ -1059,12 +1082,12 @@ class CaptureService : Service() {
     }
 
     /**
-     * 가린 뒤 도착한 프레임 한 장을 기다립니다 (v1.25).
+     * 가린 뒤 도착한 프레임 한 장을 기다립니다 (v1.25 → v1.32).
      *
      * 예전에는 대기를 시작하면서 큐를 비워(drain) 정지 화면의 단 한 장을 버렸습니다.
-     * 지금은 비우지 않고 이미 도착해 있는 최신 프레임을 바로 쓰고, 없으면
-     * [requestScreenRefresh] 로 한 장을 강제로 만들어 [FrameCapturePolicy.attemptCount] 번까지
-     * 다시 기다립니다. 순서·횟수·제한 시간은 모두 [FrameCapturePolicy] 가 정합니다.
+     * v1.32는 `hideChromeForCapture()` 뒤 [FrameCapturePolicy.DEFAULT_SETTLE_MS] 만큼 기다렸다가
+     * 큐에 남은 (오버레이가 찍힌) 옛 프레임을 모두 버리고, [requestScreenRefresh] 로 지금 화면의
+     * 새 프레임 한 장을 강제로 만듭니다. 순서·횟수·제한 시간은 모두 [FrameCapturePolicy] 가 정합니다.
      */
     private inner class FrameWaiter(
         private val reader: ImageReader,
@@ -1091,7 +1114,13 @@ class CaptureService : Service() {
             captureHandler.post {
                 if (finished.get()) return@post
                 runCatching { reader.setOnImageAvailableListener(onImageAvailable, captureHandler) }
-                grab()
+                // v1.32: 가린 뒤 SETTLE 시간 동안 큐에 남아 있던 프레임(오버레이가 찍힌 것 포함)을
+                // 모두 버립니다. 그런 다음 강제 리프레시로 지금 화면의 새 프레임 한 장을 만듭니다.
+                // (v1.25의 "가린 뒤 큐를 비우면 정지 화면의 한 장을 잃는다" 문제는 바로 이어서
+                //  requestScreenRefresh 를 요청하므로 해결됩니다.)
+                drainReader()
+                if (finished.get()) return@post
+                waitAgain(refresh = true)
             }
         }
 
@@ -1227,7 +1256,7 @@ class CaptureService : Service() {
 
     // ------------------------------------------------------------- capture
 
-    private fun capture(region: Rect?, force: Boolean = false) {
+    private fun capture(region: Rect?, force: Boolean = true, rememberRegion: Boolean = true) {
         val blockRequest = blockMode
         blockMode = false
         if (capturing) {
@@ -1245,7 +1274,7 @@ class CaptureService : Service() {
         capturing = true
         armCaptureWatchdog()
         floatButton?.state = FloatingUiSpec.BubbleState.WORKING
-        if (!force) lastRegion = region
+        if (rememberRegion) lastRegion = region
         val config = TranslationConfigStore.load(
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         )
@@ -1258,9 +1287,11 @@ class CaptureService : Service() {
             drainReader()
             mainHandler.post {
                 if (!gate.isCurrent(token) || !capturing) return@post
-                // 가린 시각을 기억해 두었다가, 그보다 먼저 만들어진 프레임(오버레이가 찍힌 것)은 버립니다.
-                val hiddenAtNanos = System.nanoTime()
                 hideChromeForCapture()
+                // v1.32: 가린 시각은 hideChromeForCapture() 가 **끝난 뒤**에 기록합니다.
+                // 예전에는 가리기 전에 기록해서, 그 사이(removeView 가 아직 반영되기 전)에
+                // 합성된 오버레이 포함 프레임도 "가린 뒤 프레임"으로 통과했습니다.
+                val hiddenAtNanos = System.nanoTime()
                 mainHandler.postDelayed({
                     if (!gate.isCurrent(token) || !capturing) return@postDelayed
                     val hadReader = imageReader != null
@@ -1384,14 +1415,26 @@ class CaptureService : Service() {
 
     private fun hideChromeForCapture() {
         floatButton?.visibility = View.INVISIBLE
-        removeOverlay(resultView)
+        removeOverlayImmediate(resultView)
         resultView = null
         clearBlocks()
+        // v1.32: 이전 화면의 번역 캐시는 새 화면에 재사용하지 않습니다.
+        resetCaptureCache()
         hideStatus()
         removeMenu()
         hideHistoryPanel()
         // 강제 리프레시용 창이 남아 있으면 같이 정리합니다(캡처 프레임에 섞이지 않게).
         releaseScreenRefresh()
+    }
+
+    /** v1.32: 캡처가 화면을 바꿀 때 이전 화면의 지문·결과 캐시를 모두 비웁니다. */
+    private fun resetCaptureCache() {
+        lastFingerprint = 0L
+        hasFingerprint = false
+        cachedRegion = null
+        cachedBlockMode = false
+        cachedBlocks = null
+        cachedText = null
     }
 
     private fun restoreChromeAfterCapture() {
@@ -1456,6 +1499,7 @@ class CaptureService : Service() {
         }
         if (blockWindows.isNotEmpty() || accessibilityOverlayView != null) {
             clearBlocks()
+            resetCaptureCache()
             hideHistoryPanel()
             showStatus("화면 크기가 바뀌어 번역 상자를 지웠습니다 · 다시 번역해 주세요", autoHideMs = 2_400)
         }
@@ -1515,10 +1559,14 @@ class CaptureService : Service() {
         val offsetY = region?.top ?: 0
 
         val fingerprint = fingerprintOf(target)
-        if (!force && hasFingerprint &&
-            blockRequest == cachedBlockMode &&
-            sameRegion(region, cachedRegion) &&
-            FrameFingerprint.isSameScreen(fingerprint, lastFingerprint)
+        val sameScreen = hasFingerprint && FrameFingerprint.isSameScreen(fingerprint, lastFingerprint)
+        if (FrameCapturePolicy.canReuseCachedResult(
+                force = force,
+                hasFingerprint = hasFingerprint,
+                sameBlockMode = blockRequest == cachedBlockMode,
+                sameRegion = sameRegion(region, cachedRegion),
+                sameScreen = sameScreen
+            )
         ) {
             runCatching { target.recycle() }
             finishCapture(token)
@@ -1747,8 +1795,8 @@ class CaptureService : Service() {
             requestProjectionFromUser()
             return
         }
-        // 같은 화면이면 OCR·번역 없이 캐시로 곱바로 보여 줍니다.
-        capture(null)
+        // v1.32: 사용자가 직접 누른 번역은 항상 지금 화면을 새로 캡처·인식합니다(이전 캐시 재사용 금지).
+        capture(null, force = true)
     }
 
     /** OCR 없이 지금 화면 프레임에서 밝기 격자만 다시 떠 둡니다(다시 보기 뒤 움직임 감시 기준). */
@@ -1762,6 +1810,9 @@ class CaptureService : Service() {
 
     private fun clearBlocks() {
         stopMotionWatch()
+        // v1.32: debounce 되어 대기 중인 블록 렌더 콜백까지 취소합니다(이전 화면 블록이 늦게 뜨는 것 방지).
+        mainHandler.removeCallbacks(blockRenderRunnable)
+        blockRenderQueued = false
         pendingBlockRender = null
         clearBlockWindows()
         hideAccessibilityOverlay()
@@ -1790,12 +1841,7 @@ class CaptureService : Service() {
         pendingBlockRender = blocks
         if (blockRenderQueued) return
         blockRenderQueued = true
-        mainHandler.postDelayed({
-            blockRenderQueued = false
-            val latest = pendingBlockRender
-            pendingBlockRender = null
-            if (latest != null) showBlocks(latest)
-        }, BLOCK_RENDER_INTERVAL_MS)
+        mainHandler.postDelayed(blockRenderRunnable, BLOCK_RENDER_INTERVAL_MS)
     }
 
     /**
@@ -1882,7 +1928,7 @@ class CaptureService : Service() {
     // ------------------------------------------------------- history (v1.26)
 
     private fun hideHistoryPanel() {
-        removeOverlay(historyPanel)
+        removeOverlayImmediate(historyPanel)
         historyPanel = null
     }
 
@@ -2725,7 +2771,7 @@ class CaptureService : Service() {
     }
 
     private fun clearBlockWindows() {
-        for (window in blockWindows) removeOverlay(window.view)
+        for (window in blockWindows) removeOverlayImmediate(window.view)
         blockWindows.clear()
     }
 
@@ -2798,7 +2844,9 @@ class CaptureService : Service() {
                 }
                 addView(swap)
             }
-            addView(resultAction("다시 번역", primary = false) { capture(lastRegion, force = true) })
+            addView(resultAction("다시 번역", primary = false) {
+                capture(lastRegion, force = true, rememberRegion = false)
+            })
             addView(resultAction("복사", primary = false) {
                 val body = state.currentText()
                 val clipboard = getSystemService(ClipboardManager::class.java)

@@ -12,7 +12,12 @@ package com.dsa.test02
 object FrameFingerprint {
     const val GRID_WIDTH = 9
     const val GRID_HEIGHT = 8
-    const val DEFAULT_THRESHOLD = 6
+
+    /**
+     * v1.32: 6비트는 흰 배경 채팅 화면처럼 레이아웃이 비슷한 **다른** 화면도 같은 화면으로
+     * 판정했습니다(9×8 격자 대부분이 흰 배경이라 비교 비트가 거의 0). 2비트로 좁혔습니다.
+     */
+    const val DEFAULT_THRESHOLD = 2
 
     /** ARGB 픽셀 배열에서 64비트 지문을 만듭니다. */
     fun hash(argb: IntArray, width: Int, height: Int): Long {

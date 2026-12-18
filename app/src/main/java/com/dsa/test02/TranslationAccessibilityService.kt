@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -82,12 +83,25 @@ class TranslationAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 지금 떠 있는 접근성 오버레이 창을 뗍니다. */
+    /**
+     * 지금 떠 있는 접근성 오버레이 창을 뗍니다.
+     *
+     * v1.32: 캡처 직후 프레임에 이전 번역 상자가 찍히지 않도록, 먼저 뷰를 `INVISIBLE` 로
+     * 바꿔 그리기를 멈춘 뒤 `WindowManager.removeViewImmediate()` 로 **즉시** 창을 뗍니다.
+     * `removeView()` 는 다음 트래버설까지 창이 화면 합성에 남아 있어, 그 사이에 만들어진
+     * 프레임을 캡처하면 이전 화면의 번역 상자가 그대로 OCR·표시될 수 있었습니다.
+     */
     fun hideOverlay() {
         val view = overlayView ?: return
         overlayView = null
-        val wm = windowManager
-        if (wm != null) runCatching { wm.removeView(view) }
+        runCatching { view.visibility = View.INVISIBLE }
+        val wm = windowManager ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val removed = runCatching { wm.removeViewImmediate(view) }.isSuccess
+            if (!removed) runCatching { wm.removeView(view) }
+        } else {
+            runCatching { wm.removeView(view) }
+        }
     }
 
     /** 접근성 전체 화면 창의 LayoutParams. 100% 불투명 + 터치 완전 통과. */

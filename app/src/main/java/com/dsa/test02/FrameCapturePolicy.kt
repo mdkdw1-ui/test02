@@ -133,8 +133,28 @@ class FrameCapturePolicy(
     }
 
     companion object {
-        /** 오버레이를 가린 뒤 새 프레임이 합성될 때까지의 대기(ms). */
-        const val DEFAULT_SETTLE_MS = 80L
+        /**
+         * 오버레이를 가린 뒤 새 프레임이 합성될 때까지의 대기(ms).
+         *
+         * v1.32: 80ms 는 `removeView()` 로 떼는 창이 아직 화면에 남아 있는 동안 다음 프레임이
+         * 합성될 수 있어 150ms 로 늘렸습니다(창은 `removeViewImmediate` 로 즉시 뗍니다).
+         */
+        const val DEFAULT_SETTLE_MS = 150L
+
+        /**
+         * v1.32: 캡처한 화면의 지문이 이전 화면과 "같다"고 나왔을 때 이전 번역 캐시를 써도 되는지.
+         *
+         * 사용자가 직접 번역을 요청한 [force] 요청은 지문이 같아도 절대 캐시를 쓰지 않습니다.
+         * dHash(9×8, 63비트)는 흰 배경 채팅 화면처럼 레이아웃이 비슷한 다른 화면도 몇 비트 안에서
+         * 같다고 볼 수 있어, 수동 요청에서 이전 화면 번역이 그대로 다시 뜨는 원인이 되었습니다.
+         */
+        fun canReuseCachedResult(
+            force: Boolean,
+            hasFingerprint: Boolean,
+            sameBlockMode: Boolean,
+            sameRegion: Boolean,
+            sameScreen: Boolean
+        ): Boolean = !force && hasFingerprint && sameBlockMode && sameRegion && sameScreen
 
         /** 한 번의 캡처에서 프레임을 기다리는 최대 횟수(첫 대기 + 강제 리프레시 재시도). */
         const val DEFAULT_ATTEMPTS = 3
