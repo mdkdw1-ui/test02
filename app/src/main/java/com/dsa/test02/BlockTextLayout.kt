@@ -35,6 +35,58 @@ object BlockTextLayout {
     )
 
     /**
+     * v1.28: 실제로 측정한 글자 높이([measureHeight])를 보며, [budgetHeightPx] 안에 들어오는
+     * 가장 큰 글자 크기를 고릅니다. 최대 크기에서 시작해 1px씩 줄이고, 최소 크기 밑으로는
+     * 내려가지 않습니다. 최소 크기에서도 예산을 넘으면 최소 크기를 돌려주고, 호출 쪽이
+     * [boxHeightFor]로 상자 높이를 필요한 만큼 늘립니다(문장을 자르지 않기 위해서입니다).
+     */
+    fun fitFontPx(
+        maxFontPx: Float,
+        minFontPx: Float,
+        budgetHeightPx: Float,
+        measureHeight: (Float) -> Float
+    ): Float {
+        val floor = minFontPx.coerceAtLeast(1f)
+        var font = maxFontPx.coerceAtLeast(floor)
+        while (true) {
+            if (measureHeight(font) <= budgetHeightPx || font <= floor) return font
+            font = max(floor, font - 1f)
+        }
+    }
+
+    /**
+     * v1.28: 측정된 레이아웃 전체 높이를 담을 상자 높이. 원문 상자보다 작아지지 않으며,
+     * 예산([budgetHeightPx])을 넘더라도 문장이 잘리지 않도록 필요한 높이를 그대로 돌려줍니다.
+     */
+    fun boxHeightFor(layoutHeightPx: Int, padYPx: Float, minHeightPx: Float): Float =
+        max(minHeightPx, layoutHeightPx + padYPx * 2f)
+
+    /**
+     * v1.28: 원문 상자 양옆에 여유가 있을 때 번역문이 줄바꿈을 덜 하도록 넓힐 수 있는 폭.
+     * 화면 오른쪽 여백과 오른쪽 이웃 블록([nextBlockLeftPx])을 침범하지 않고,
+     * 원문 폭의 [maxWidthGrowth]배를 넘지 않습니다.
+     */
+    fun availableWidthPx(
+        baseWidthPx: Int,
+        leftPx: Int,
+        screenWidthPx: Int,
+        rightEdgeMarginPx: Int,
+        nextBlockLeftPx: Int?,
+        neighborGapPx: Int,
+        maxWidthGrowth: Float = AdaptiveOverlaySpec.MAX_WIDTH_GROWTH
+    ): Int {
+        val base = baseWidthPx.coerceAtLeast(1)
+        val screenLimit = (screenWidthPx - leftPx - rightEdgeMarginPx).coerceAtLeast(base)
+        val neighborLimit = nextBlockLeftPx?.let {
+            (it - neighborGapPx - leftPx).coerceAtLeast(base)
+        } ?: Int.MAX_VALUE
+        val limit = min(screenLimit, neighborLimit)
+        val growthLimit = ceil(base * maxWidthGrowth.coerceAtLeast(1f))
+            .toInt().coerceAtLeast(base)
+        return min(growthLimit, limit).coerceAtLeast(base)
+    }
+
+    /**
      * v1.27: 화면 맞춤 오버레이는 여백([padXOverride]/[padYOverride])과 세로 성장 한도
      * ([maxBoxGrowth])를 직접 지정할 수 있습니다. 기본값은 v1.26까지의 다크 카드 계산과 같습니다.
      */

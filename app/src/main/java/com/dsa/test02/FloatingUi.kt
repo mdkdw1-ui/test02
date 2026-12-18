@@ -23,15 +23,15 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.27"
-    const val VERSION_CODE = 127
+    const val VERSION_NAME = "1.28"
+    const val VERSION_CODE = 128
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
     const val HEADER_TITLE = NAME
     const val HEADER_SUBTITLE = "화면 글자 인식 + 자동 번역"
 
-    /** 메인 화면 제목: `My 화면번역 v1.27` */
+    /** 메인 화면 제목: `My 화면번역 v1.28` */
     fun titleWithVersion(): String = "$NAME v$VERSION_NAME"
 }
 

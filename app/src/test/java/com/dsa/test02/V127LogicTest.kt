@@ -26,10 +26,11 @@ class V127LogicTest {
     // ------------------------------------------------------------ 버전
 
     @Test
-    fun versionIs127() {
-        assertEquals(127, AppBrand.VERSION_CODE)
-        assertEquals("1.27", AppBrand.VERSION_NAME)
-        assertEquals("My 화면번역 v1.27", AppBrand.titleWithVersion())
+    fun versionIsAtLeast127() {
+        // v1.28에서 버전이 올라가 "127 이상 + build.gradle 일치"로 완화합니다(V125·V126과 같은 방식).
+        assertTrue(AppBrand.VERSION_CODE >= 127)
+        assertEquals("1." + (AppBrand.VERSION_CODE - 100), AppBrand.VERSION_NAME)
+        assertEquals("My 화면번역 v${AppBrand.VERSION_NAME}", AppBrand.titleWithVersion())
     }
 
     @Test
@@ -39,8 +40,6 @@ class V127LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("127", code)
-        assertEquals("1.27", name)
         assertEquals(AppBrand.VERSION_CODE.toString(), code)
         assertEquals(AppBrand.VERSION_NAME, name)
     }
@@ -149,15 +148,18 @@ class V127LogicTest {
 
     @Test
     fun specTokensAreInRequestedRanges() {
+        // v1.28: 복잡한 배경도 100% 불투명으로 덮어 원문 비침을 없앴습니다.
         val alpha = (AdaptiveOverlaySpec.BUSY_BACKGROUND_ALPHA * 100.0 / 255.0)
-        assertTrue("복잡한 배경 알파 $alpha% 는 82~88%", alpha in 82.0..88.0)
+        assertTrue("복잡한 배경 알파 $alpha% 는 95~100%", alpha in 95.0..100.0)
         assertTrue(AdaptiveOverlaySpec.SIMPLE_CORNER_DP in 0f..3f)
         assertEquals(0f, AdaptiveOverlaySpec.MIN_BOX_WIDTH_DP, 0.001f)
         assertTrue(AdaptiveOverlaySpec.SIMPLE_PAD_X_DP <= 3f)
         assertTrue(AdaptiveOverlaySpec.SIMPLE_PAD_Y_DP <= 2f)
         assertTrue(AdaptiveOverlaySpec.BUSY_STROKE_WIDTH_DP > 0f)
-        assertEquals(4.5, AdaptiveOverlaySpec.MIN_CONTRAST, 0.001)
-        assertTrue(AdaptiveOverlaySpec.MAX_BOX_GROWTH < BlockTextLayout.MAX_BOX_GROWTH)
+        assertTrue("v1.28 대비 하한 6.0 이상", AdaptiveOverlaySpec.MIN_CONTRAST >= 6.0)
+        assertTrue("v1.28 세로 성장 한도 3.0 이상", AdaptiveOverlaySpec.MAX_BOX_GROWTH >= 3.0f)
+        assertTrue(AdaptiveOverlaySpec.ERASE_MARGIN_DP in 3.5f..4.0f)
+        assertTrue(AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO >= 0.95f)
     }
 
     @Test
@@ -178,7 +180,7 @@ class V127LogicTest {
         assertEquals("최소 폭을 강제하지 않습니다", 0f, style.minBoxWidthDp, 0.001f)
         assertEquals("단순 배경은 외곽선 없음", 0f, style.strokeWidthDp, 0.001f)
         val ratio = BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor)
-        assertTrue("글자 대비 $ratio 는 4.5 이상", ratio >= 4.5)
+        assertTrue("글자 대비 $ratio 는 ${AdaptiveOverlaySpec.MIN_CONTRAST} 이상", ratio >= AdaptiveOverlaySpec.MIN_CONTRAST)
         assertTrue("밝은 배경에는 어두운 글자", BlockOverlayStyle.relativeLuminance(style.textColor) < 0.2)
     }
 
@@ -194,13 +196,14 @@ class V127LogicTest {
         assertFalse(style.busy)
         assertEquals(bg, style.backgroundColor)
         assertTrue("어두운 배경에는 밝은 글자", BlockOverlayStyle.relativeLuminance(style.textColor) > 0.6)
-        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= 4.5)
+        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= AdaptiveOverlaySpec.MIN_CONTRAST)
     }
 
     @Test
     fun estimatedTextColorKeepsOriginalHueWhenContrastIsEnough() {
         val white = 0xFFFFFFFF.toInt()
-        val blue = 0xFF2563EB.toInt()
+        // v1.28: 하한이 6.0으로 올라가 흰 배경과 6.0 이상 대비가 나는 진한 파랑을 씁니다.
+        val blue = 0xFF1D4ED8.toInt()
         val edge = IntArray(20) { white }
         val inner = IntArray(64) { index -> if (index % 2 == 0) blue else white }
         val style = AdaptiveOverlayPolicy.resolve(
@@ -208,7 +211,7 @@ class V127LogicTest {
         )
         assertFalse(style.busy)
         assertEquals("대비가 충분한 원문 파란 글자색을 살립니다", blue, style.textColor)
-        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= 4.5)
+        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= AdaptiveOverlaySpec.MIN_CONTRAST)
     }
 
     @Test
@@ -221,25 +224,24 @@ class V127LogicTest {
             AdaptiveSample(edge, inner, boxWidthPx = 200, boxHeightPx = 40)
         )
         assertFalse(style.busy)
-        // 원래 회색 글자(#9CA3AF)는 배경과 대비가 4.5 미만이라 #111827로 보정됩니다.
+        // 원래 회색 글자(#9CA3AF)는 배경과 대비가 6.0 미만이라 #111827로 보정됩니다.
         assertEquals(AdaptiveOverlaySpec.DARK_TEXT, style.textColor)
         val ratio = BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor)
-        assertTrue("보정 후 대비 $ratio", ratio >= 4.5)
+        assertTrue("보정 후 대비 $ratio", ratio >= AdaptiveOverlaySpec.MIN_CONTRAST)
     }
 
     @Test
-    fun ensureContrastMeetsThresholdAcrossLuminanceRange() {
-        // 배경 휘도 0.18~0.22 사이(#7A7A7A 부근)에서는 #111827·흰색 둘 다 4.5 미만일 수 있어
-        // 순흑으로 마저 보정합니다.
+    fun ensureReadablePairMeetsThresholdAcrossLuminanceRange() {
+        // v1.28: 중간 휘도 배경은 글자색만으로 6.0에 닿지 않으므로 배경까지 함께 보정합니다.
         val mid = 0xFF7A7A7A.toInt()
-        val corrected = AdaptiveOverlayPolicy.ensureContrast(0xFF777777.toInt(), mid)
-        val ratio = BlockOverlayStyle.contrastRatio(corrected, mid)
-        assertTrue("중간 휘도 배경에서도 대비 $ratio >= 4.5", ratio >= 4.5)
+        val pair = AdaptiveOverlayPolicy.ensureReadablePair(0xFF777777.toInt(), mid)
+        val ratio = BlockOverlayStyle.contrastRatio(pair.textColor, pair.backgroundColor)
+        assertTrue("중간 휘도 배경에서도 대비 $ratio >= ${AdaptiveOverlaySpec.MIN_CONTRAST}", ratio >= AdaptiveOverlaySpec.MIN_CONTRAST)
         assertTrue(
-            "보정색은 #111827·흰색·순흑 중 하나",
-            corrected == AdaptiveOverlaySpec.DARK_TEXT ||
-                corrected == AdaptiveOverlaySpec.LIGHT_TEXT ||
-                corrected == AdaptiveOverlaySpec.DEEP_DARK_TEXT
+            "보정 글자색은 #111827·흰색·순흑 중 하나",
+            pair.textColor == AdaptiveOverlaySpec.DARK_TEXT ||
+                pair.textColor == AdaptiveOverlaySpec.LIGHT_TEXT ||
+                pair.textColor == AdaptiveOverlaySpec.DEEP_DARK_TEXT
         )
         // 밝은 배경은 #111827, 어두운 배경은 흰색.
         assertEquals(
@@ -250,10 +252,17 @@ class V127LogicTest {
             AdaptiveOverlaySpec.LIGHT_TEXT,
             AdaptiveOverlayPolicy.readableTextColor(0xFF111827.toInt())
         )
+        // 밝은 배경·어두운 배경은 배경색을 그대로 두고 글자색만 바꿉니다.
+        val lightPair = AdaptiveOverlayPolicy.ensureReadablePair(0xFFAAAAAA.toInt(), 0xFFFFFFFF.toInt())
+        assertEquals(0xFFFFFFFF.toInt(), lightPair.backgroundColor)
+        assertEquals(AdaptiveOverlaySpec.DARK_TEXT, lightPair.textColor)
+        val darkPair = AdaptiveOverlayPolicy.ensureReadablePair(0xFF777777.toInt(), 0xFF111827.toInt())
+        assertEquals(0xFF111827.toInt(), darkPair.backgroundColor)
+        assertEquals(AdaptiveOverlaySpec.LIGHT_TEXT, darkPair.textColor)
     }
 
     @Test
-    fun busyPhotoBackgroundUsesTranslucentFillAndStroke() {
+    fun busyPhotoBackgroundUsesOpaqueFillAndStroke() {
         val colors = intArrayOf(
             0xFFB91C1C.toInt(), 0xFF16A34A.toInt(), 0xFF1D4ED8.toInt(), 0xFFEAB308.toInt(),
             0xFF9333EA.toInt(), 0xFF0891B2.toInt(), 0xFFEA580C.toInt(), 0xFFDB2777.toInt(),
@@ -266,7 +275,7 @@ class V127LogicTest {
         )
         assertTrue("복잡한 배경으로 판정되어야 합니다", style.busy)
         val alpha = BlockOverlayStyle.alphaOf(style.backgroundColor)
-        assertTrue("반투명 알파 $alpha 는 82~88% 범위", alpha in 0xD1..0xE0)
+        assertTrue("v1.28 원문 비침 제거: 알파 $alpha 는 100%", alpha == 0xFF)
         assertTrue("얇은 글자 외곽선을 씁니다", style.strokeWidthDp > 0f && style.strokeWidthDp <= 2f)
         assertTrue(
             "외곽선은 흑 또는 백",
@@ -276,8 +285,8 @@ class V127LogicTest {
         assertTrue("외곽선은 글자색과 달라야 합니다", style.strokeColor != style.textColor)
         val bgOpaque = style.backgroundColor or 0xFF000000.toInt()
         assertTrue(
-            "글자 대비 >= 4.5",
-            BlockOverlayStyle.contrastRatio(style.textColor, bgOpaque) >= 4.5
+            "글자 대비 >= ${AdaptiveOverlaySpec.MIN_CONTRAST}",
+            BlockOverlayStyle.contrastRatio(style.textColor, bgOpaque) >= AdaptiveOverlaySpec.MIN_CONTRAST
         )
         assertTrue(style.cornerDp <= 6f)
     }
@@ -323,7 +332,7 @@ class V127LogicTest {
         )
         assertFalse(style.sampled)
         assertEquals(0xFF, BlockOverlayStyle.alphaOf(style.backgroundColor))
-        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= 4.5)
+        assertTrue(BlockOverlayStyle.contrastRatio(style.textColor, style.backgroundColor) >= AdaptiveOverlaySpec.MIN_CONTRAST)
         assertFalse(style.busy)
         assertEquals("샘플 실패 기본값", AdaptiveOverlayPolicy.fallback(), style)
     }
@@ -345,7 +354,7 @@ class V127LogicTest {
         assertEquals(2f, plan.padXPx, 0.001f)
         assertEquals(1f, plan.padYPx, 0.001f)
         assertTrue(
-            "세로 성장은 1.45배 안: ${plan.boxHeightPx}",
+            "세로 성장은 ${AdaptiveOverlaySpec.MAX_BOX_GROWTH}배 안: ${plan.boxHeightPx}",
             plan.boxHeightPx <= (20 * AdaptiveOverlaySpec.MAX_BOX_GROWTH).toInt()
         )
         // 기본값(다크 카드)은 기존과 같은 여백 계산을 유지합니다.

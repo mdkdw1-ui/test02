@@ -1,6 +1,7 @@
 package com.dsa.test02
 
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -28,14 +29,17 @@ object OverlayStyleModes {
  * 화면 맞춤(Adaptive) 오버레이의 모양 값.
  *
  * 참고: ciddwd/overlay-translator 의 `AdaptiveOverlayStyle` + `ERASE_SOURCE` 방식.
- * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V127LogicTest])로 검증합니다.
+ * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V127LogicTest], [V128LogicTest])로 검증합니다.
+ *
+ * v1.28: 원문 비침·삐져나옴을 없애기 위해 단순·복잡 배경 모두 100% 불투명으로 원문을 지우고,
+ * 지우기 여백을 3.75dp로 넓혔습니다. 글자 크기(0.95)·명암비(6.0)도 함께 올렸습니다.
  */
 object AdaptiveOverlaySpec {
     /** 단순 배경: 원문을 완전히 덮어 지우는 불투명 배경. */
     const val SIMPLE_BACKGROUND_ALPHA = 0xFF
 
-    /** 복잡한 배경(사진·그라데이션): 대표 배경색을 약 85% 알파로 깔아 원문을 은근히 가립니다(82~88%). */
-    const val BUSY_BACKGROUND_ALPHA = 0xD9
+    /** 복잡한 배경(사진·그라데이션): v1.28부터 원문이 비치지 않도록 100% 불투명으로 덮습니다. */
+    const val BUSY_BACKGROUND_ALPHA = 0xFF
 
     /** 단순 배경 모서리 둥글기(dp): 0~3dp만 살짝 둥글게. */
     const val SIMPLE_CORNER_DP = 2f
@@ -54,8 +58,8 @@ object AdaptiveOverlaySpec {
     /** 복잡한 배경에서 글자 둘레에 그리는 외곽선 두께(dp). */
     const val BUSY_STROKE_WIDTH_DP = 1.5f
 
-    /** 글자·배경 명암비 하한(WCAG 일반 글자 권장치). */
-    const val MIN_CONTRAST = 4.5
+    /** 글자·배경 명암비 하한. v1.28에서 4.5 → 6.0으로 올려 옅은 회색 글자가 남지 않게 합니다. */
+    const val MIN_CONTRAST = 6.0
 
     /** 대비 보정용 어두운 글자색. */
     val DARK_TEXT: Int = 0xFF111827.toInt()
@@ -67,17 +71,29 @@ object AdaptiveOverlaySpec {
     val DARK_STROKE: Int = 0xFF000000.toInt()
     val LIGHT_STROKE: Int = 0xFFFFFFFF.toInt()
 
-    /** 배경 중간 휘도(0.183~0.217)에서 #111827·흰색 모두 4.5에 못 미칠 때만 쓰는 순흑 보정. */
+    /** 배경 중간 휘도에서 #111827·흰색 모두 6.0에 못 미칠 때 쓰는 순흑 보정. */
     val DEEP_DARK_TEXT: Int = 0xFF000000.toInt()
 
-    /** 원문 자국(안티앨리어싱)까지 덮도록 상자를 바깥으로 살짝 넓히는 값(dp). */
-    const val ERASE_MARGIN_DP = 1f
+    /** 원문 자국(안티앨리어싱·삐져나온 획)까지 덮도록 상자를 바깥으로 넓히는 값(dp). v1.28: 1 → 3.75. */
+    const val ERASE_MARGIN_DP = 3.75f
 
-    /** 원문 줄 높이 대비 번역 글자 최대 크기 비율. */
-    const val MAX_FONT_HEIGHT_RATIO = 0.86f
+    /** 원문 줄 높이 대비 번역 글자 최대 크기 비율. v1.28: 0.86 → 0.95. */
+    const val MAX_FONT_HEIGHT_RATIO = 0.95f
 
-    /** 번역문이 길 때 원문 상자 높이를 늘릴 수 있는 최대 배수(이웃 UI 가리지 않게 1.9 → 1.45). */
-    const val MAX_BOX_GROWTH = 1.45f
+    /** 번역문이 길 때 원문 상자 높이를 늘릴 수 있는 최대 배수. v1.28: 1.45 → 3.5(그보다 길면 필요한 만큼 더 늘림). */
+    const val MAX_BOX_GROWTH = 3.5f
+
+    /** 번역문 양옆으로 여유가 있을 때 상자 폭을 원문 대비 넓힐 수 있는 최대 배수. */
+    const val MAX_WIDTH_GROWTH = 1.3f
+
+    /** 폭을 넓힐 때 오른쪽 이웃 블록과 띄우는 여백(dp). */
+    const val NEIGHBOR_GAP_DP = 2f
+
+    /** 화면 오른쪽 가장자리에서 추가로 비워 두는 여백(dp). */
+    const val SCREEN_EDGE_MARGIN_DP = 1f
+
+    /** 화면 맞춤 번역문 줄 간격 배수. 작은 화면에서도 줄이 붙어 보이지 않게 1.22. */
+    const val LINE_SPACING_MULT = 1.22f
 
     /** 화면 맞춤 모드에서는 작은 글자에 최소 폭을 강제하지 않습니다(기존 60dp → 0dp). */
     const val MIN_BOX_WIDTH_DP = 0f
@@ -93,16 +109,16 @@ object AdaptiveOverlaySpec {
     const val MIN_SAMPLE_COUNT = 3
 
     /** 단순 배경 판정 임계값: 한 색 버킷이 차지하는 비율. */
-    const val SIMPLE_MIN_DOMINANCE = 0.55f
+    const val SIMPLE_MIN_DOMINANCE = 0.60f
 
-    /** 단순 배경 판정: 색의 상대 휘도 표준편차 상한. */
-    const val SIMPLE_MAX_LUMA_STDDEV = 0.10f
+    /** 단순 배경 판정: 색의 상대 휘도 표준편차 상한. v1.28: 말풍선 테두리·안티앨리어싱이 조금 섞여도 단순 배경으로 봅니다. */
+    const val SIMPLE_MAX_LUMA_STDDEV = 0.20f
 
     /** 단순 배경 판정: 대표색과의 평균 채널 편차 상한(0~1). */
-    const val SIMPLE_MAX_CHANNEL_DEVIATION = 0.10f
+    const val SIMPLE_MAX_CHANNEL_DEVIATION = 0.18f
 
     /** 단순 배경 판정: 종합 신뢰도 하한. */
-    const val SIMPLE_MIN_CONFIDENCE = 0.50f
+    const val SIMPLE_MIN_CONFIDENCE = 0.55f
 
     /** 글자색 추정 시 배경과 가장 먼 상위 표본 비율. */
     const val TEXT_ESTIMATE_TOP_FRACTION = 0.125f
@@ -140,6 +156,12 @@ data class AdaptiveOverlayStyle(
     val confidence: Float,
     /** 비트맵에서 실제 샘플링했는지(아니면 안전 폴백). */
     val sampled: Boolean
+)
+
+/** v1.28: 최소 명암비를 만족하도록 함께 보정된 배경색·글자색 쌍. */
+data class ReadableColors(
+    val backgroundColor: Int,
+    val textColor: Int
 )
 
 /** 주변 색 표본에서 계산한 대표 배경 통계. */
@@ -231,9 +253,11 @@ object AdaptiveSampleGrid {
  * - 분산: 상대 휘도 표준편차와 대표색과의 평균 채널 편차.
  * - 단순 배경(단색·단순 UI)이면 불투명 배경으로 원문을 덮고(ERASE_SOURCE), 모서리 0~3dp,
  *   여백 최소, 테두리·그림자 없음.
- * - 복잡한 배경(사진·그라데이션)이면 대표 배경색을 약 85% 알파로 깔고 글자에 흑/백 외곽선.
+ * - 복잡한 배경(사진·그라데이션)이면 v1.28부터 100% 불투명 대표 배경색으로 원문을 완전히 지우고
+ *   글자에 흑/백 외곽선으로 시안성을 보강합니다.
  * - 글자색: 블록 내부에서 배경과 가장 먼 상위 표본의 평균으로 추정하되,
- *   [BlockOverlayStyle.contrastRatio] 기준 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상이 되게 보정.
+ *   [BlockOverlayStyle.contrastRatio] 기준 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상이 되게 보정합니다.
+ *   중간 휘도 배경처럼 글자색만으로 6.0에 닿지 않으면 배경을 밝게/어둡게 당겨 쌍으로 보장합니다.
  */
 object AdaptiveOverlayPolicy {
 
@@ -254,10 +278,10 @@ object AdaptiveOverlayPolicy {
 
         if (simple) {
             val estimatedText = estimateTextColor(inner, backgroundRgb)
-            val text = ensureContrast(estimatedText, backgroundRgb)
+            val colors = ensureReadablePair(estimatedText, backgroundRgb)
             return AdaptiveOverlayStyle(
-                backgroundColor = opaque(backgroundRgb),
-                textColor = opaque(text),
+                backgroundColor = opaque(colors.backgroundColor),
+                textColor = opaque(colors.textColor),
                 strokeColor = 0,
                 strokeWidthDp = 0f,
                 cornerDp = AdaptiveOverlaySpec.SIMPLE_CORNER_DP,
@@ -270,7 +294,8 @@ object AdaptiveOverlayPolicy {
             )
         }
 
-        val text = ensureContrast(readableTextColor(backgroundRgb), backgroundRgb)
+        val colors = ensureReadablePair(readableTextColor(backgroundRgb), backgroundRgb)
+        val text = colors.textColor
         val stroke = if (text == AdaptiveOverlaySpec.LIGHT_TEXT) {
             AdaptiveOverlaySpec.DARK_STROKE
         } else {
@@ -278,7 +303,7 @@ object AdaptiveOverlayPolicy {
         }
         return AdaptiveOverlayStyle(
             backgroundColor = (AdaptiveOverlaySpec.BUSY_BACKGROUND_ALPHA shl 24) or
-                (backgroundRgb and 0x00FFFFFF),
+                (colors.backgroundColor and 0x00FFFFFF),
             textColor = opaque(text),
             strokeColor = stroke,
             strokeWidthDp = AdaptiveOverlaySpec.BUSY_STROKE_WIDTH_DP,
@@ -383,9 +408,64 @@ object AdaptiveOverlayPolicy {
     }
 
     /**
-     * 글자색 대비를 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상으로 보장합니다.
-     * 추정색이 충분히 진하면 그대로 두고, 부족하면 배경 휘도에 따라 어두운 색(#111827) 또는
-     * 흰색(#FFFFFF)으로 바꿉니다. 중간 휘도에서 둘 다 4.5에 못 미치면 순흑으로 마저 보정합니다.
+     * v1.28: 배경과 글자를 한 쌍으로 보정해 명암비 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상을 보장합니다.
+     *
+     * 추정 글자색이 충분히 진하면 그대로 두고, 부족하면 밝은 배경엔 진한 먹색(#111827),
+     * 어두운 배경엔 순백(#FFFFFF)으로 바꿉니다. 중간 휘도 배경은 어떤 글자색으로도 6.0에
+     * 닿지 않으므로 배경을 흰색 또는 검정 쪽으로 조금 당겨 대비를 확보합니다.
+     */
+    fun ensureReadablePair(textColor: Int, backgroundRgb: Int): ReadableColors {
+        val bg = opaque(backgroundRgb)
+        val candidate = opaque(textColor)
+        if (BlockOverlayStyle.contrastRatio(candidate, bg) >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return ReadableColors(bg, candidate)
+        }
+        val darkRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.DARK_TEXT, bg)
+        val lightRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.LIGHT_TEXT, bg)
+        if (darkRatio >= lightRatio && darkRatio >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return ReadableColors(bg, AdaptiveOverlaySpec.DARK_TEXT)
+        }
+        if (lightRatio > darkRatio && lightRatio >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return ReadableColors(bg, AdaptiveOverlaySpec.LIGHT_TEXT)
+        }
+        // 중간 휘도 구간: 배경을 흰색/검정 쪽으로 당겨 어두운 글자 또는 흰 글자와의 대비를 확보합니다.
+        val lighterBg = pullBackground(bg, 0xFFFFFFFF.toInt(), AdaptiveOverlaySpec.DARK_TEXT)
+        val darkerBg = pullBackground(bg, 0xFF000000.toInt(), AdaptiveOverlaySpec.LIGHT_TEXT)
+        return if (lighterBg != null && darkerBg != null) {
+            if (colorDistance(bg, lighterBg) <= colorDistance(bg, darkerBg)) {
+                ReadableColors(lighterBg, AdaptiveOverlaySpec.DARK_TEXT)
+            } else {
+                ReadableColors(darkerBg, AdaptiveOverlaySpec.LIGHT_TEXT)
+            }
+        } else if (lighterBg != null) {
+            ReadableColors(lighterBg, AdaptiveOverlaySpec.DARK_TEXT)
+        } else if (darkerBg != null) {
+            ReadableColors(darkerBg, AdaptiveOverlaySpec.LIGHT_TEXT)
+        } else {
+            ReadableColors(bg, if (lightRatio >= darkRatio) AdaptiveOverlaySpec.LIGHT_TEXT else AdaptiveOverlaySpec.DARK_TEXT)
+        }
+    }
+
+    /** 배경색을 [target] 쪽으로 1%씩 섞어 [text] 와의 대비가 기준을 넘는 첫 색을 찾습니다. */
+    private fun pullBackground(backgroundRgb: Int, target: Int, text: Int): Int? {
+        for (step in 1..100) {
+            val t = step / 100f
+            val blended = argb(
+                0xFF,
+                (redOf(backgroundRgb) + (redOf(target) - redOf(backgroundRgb)) * t).roundToInt(),
+                (greenOf(backgroundRgb) + (greenOf(target) - greenOf(backgroundRgb)) * t).roundToInt(),
+                (blueOf(backgroundRgb) + (blueOf(target) - blueOf(backgroundRgb)) * t).roundToInt()
+            )
+            if (BlockOverlayStyle.contrastRatio(text, blended) >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+                return blended
+            }
+        }
+        return null
+    }
+
+    /**
+     * 고정 배경에서 쓸 수 있는 가장 진한 글자색(#111827·흰색·흑/백)을 고릅니다.
+     * 배경을 바꿀 수 있으면 [ensureReadablePair] 를 쓰세요.
      */
     fun ensureContrast(textColor: Int, backgroundRgb: Int): Int {
         val bg = opaque(backgroundRgb)
@@ -401,7 +481,7 @@ object AdaptiveOverlayPolicy {
         if (lightRatio > darkRatio && lightRatio >= AdaptiveOverlaySpec.MIN_CONTRAST) {
             return AdaptiveOverlaySpec.LIGHT_TEXT
         }
-        // 중간 휘도 구간: #111827·흰색 둘 다 4.5 미만이면 흑/백 극단으로 보정합니다.
+        // 중간 휘도 구간: #111827·흰색 둘 다 6.0 미만이면 흑/백 극단으로 보정합니다.
         val blackRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.DEEP_DARK_TEXT, bg)
         val whiteRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.LIGHT_TEXT, bg)
         return if (blackRatio >= whiteRatio) {

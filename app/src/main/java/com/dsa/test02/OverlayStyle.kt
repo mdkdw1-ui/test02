@@ -52,8 +52,8 @@ object BlockOverlayStyle {
     /** 줄 간격 배수(원문 상자 높이 계산과 같은 값을 씁니다). v1.26에서 숨 쉬는 정도를 조금 늘렸습니다. */
     const val LINE_SPACING_MULT = 1.2f
 
-    /** 가장 작은 읽기 좋은 글자 크기(dp). v1.26: 10 → 10.5. */
-    const val MIN_FONT_DP = 10.5f
+    /** 가장 작은 읽기 좋은 글자 크기(dp). v1.28: 10.5 → 11.5. */
+    const val MIN_FONT_DP = 11.5f
 
     /** 번역 카드의 최소 폭(dp). 짧은 낱말도 답답해 보이지 않게 합니다. */
     const val MIN_BOX_WIDTH_DP = 60f

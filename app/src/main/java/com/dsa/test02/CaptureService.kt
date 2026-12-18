@@ -50,6 +50,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -2120,7 +2121,7 @@ class CaptureService : Service() {
                 val rect = block.rect
                 if (rect.width() <= 0 || rect.height() <= 0) continue
                 if (adaptiveMode) {
-                    addAdaptiveItem(block, widthPx)
+                    addAdaptiveItem(block, blocks, widthPx)
                 } else {
                     addCardItem(block, widthPx)
                 }
@@ -2156,18 +2157,11 @@ class CaptureService : Service() {
             )
             val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
             // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
-            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = BlockOverlayStyle.TEXT
-                isSubpixelText = true
-                isFakeBoldText = true
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                textSize = plan.fontPx
-            }
-            val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
-            val layout = buildLayout(block.translated, paint, textWidth, maxLines)
-            val boxHeight = max(
-                rect.height().toFloat(),
-                min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
+            val paint = makeTextPaint(BlockOverlayStyle.TEXT, plan.fontPx, bold = true)
+            // v1.28: 추정 maxLines 대신 문장 전체를 레이아웃에 담고 상자 높이를 레이아웃에 맞춥니다.
+            val layout = buildLayout(block.translated, paint, textWidth)
+            val boxHeight = BlockTextLayout.boxHeightFor(
+                layout.height, padY, rect.height().toFloat()
             )
             items.add(
                 Item(
@@ -2189,12 +2183,19 @@ class CaptureService : Service() {
         }
 
         /**
-         * v1.27: 원본 화면 맞춤 상자.
-         * - 단순 배경: 원문 상자에 불투명 배경색을 깔아 원문을 지우고, 모서리 2dp·여백 최소.
-         * - 복잡한 배경: 대표 배경색을 약 85% 알파로 깔고 글자에 흑/백 외곽선.
-         * - 최소 폭(60dp)을 강제하지 않고, 세로 성장도 1.45배로 제한해 이웃 UI를 덜 가립니다.
+         * v1.28: 원본 화면 맞춤 상자.
+         * - 단순·복잡 배경 모두 100% 불투명 배경색으로 원문을 완전히 지웁니다(원문 비침 제거).
+         * - 지우기 여백을 3.75dp로 넓혀 원문 글자 획이 상자 밖으로 삐져나오지 않습니다.
+         * - 글자 크기는 원문 글자 높이의 0.95배에서 시작해, 실제 레이아웃 높이를 재며
+         *   예산(원문 높이 × 3.5) 안에 들어오는 가장 큰 크기로 고릅니다. 최소 크기에서도
+         *   넘치면 상자 높이를 필요한 만큼 늘여 문장이 절대 중간에 잘리지 않습니다.
+         * - 오른쪽 이웃·화면 여백을 침범하지 않는 선에서 상자 폭을 최대 1.3배까지 넓힙니다.
          */
-        private fun addAdaptiveItem(block: TranslatedBlock, widthPx: Int) {
+        private fun addAdaptiveItem(
+            block: TranslatedBlock,
+            blocks: List<TranslatedBlock>,
+            widthPx: Int
+        ) {
             val style = block.style ?: AdaptiveOverlayPolicy.fallback()
             val rect = block.rect
             val left = max(0, rect.left - eraseMarginPx)
@@ -2202,50 +2203,62 @@ class CaptureService : Service() {
             val right = min(widthPx, rect.right + eraseMarginPx)
             val bottom = max(top + 1, rect.bottom + eraseMarginPx)
             if (right <= left || bottom <= top) return
-            val rectWidth = right - left
-            val rectHeight = bottom - top
+            val baseWidth = right - left
+            val baseHeight = bottom - top
             val padX = context.dp(style.padXDp)
             val padY = context.dp(style.padYDp)
-            val plan = BlockTextLayout.plan(
-                textLength = block.translated.length,
-                boxWidthPx = rectWidth,
-                boxHeightPx = rectHeight,
-                maxFontPx = rectHeight * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO,
-                minFontPx = minFontPx,
-                padXOverride = padX,
-                padYOverride = padY,
-                maxBoxGrowth = AdaptiveOverlaySpec.MAX_BOX_GROWTH
+            val maxFontPx = max(
+                rect.height() * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO, minFontPx
             )
-            val textWidth = (rectWidth - padX * 2f).toInt().coerceAtLeast(16)
+            val edgeMarginPx = context.dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP).toInt()
+            val neighborGapPx = context.dp(AdaptiveOverlaySpec.NEIGHBOR_GAP_DP).toInt()
+            val availableWidth = BlockTextLayout.availableWidthPx(
+                baseWidthPx = baseWidth,
+                leftPx = left,
+                screenWidthPx = widthPx,
+                rightEdgeMarginPx = edgeMarginPx,
+                nextBlockLeftPx = rightNeighborLeft(block, blocks),
+                neighborGapPx = neighborGapPx
+            )
+            // 번역문이 한 줄로 원문 폭보다 길 때만, 이웃·화면 여백 안에서 폭을 조금 넓힙니다.
+            val probePaint = makeTextPaint(style.textColor, maxFontPx, bold = true)
+            val naturalWidth =
+                ceil(probePaint.measureText(block.translated)).toInt() + ceil(padX * 2f).toInt()
             val boxWidth = min(
-                max(rectWidth.toFloat(), textWidth + padX * 2f),
-                (widthPx - left).coerceAtLeast(1).toFloat()
-            )
-            val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
-            val fillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = style.textColor
-                isSubpixelText = true
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                textSize = plan.fontPx
+                availableWidth.toFloat(),
+                max(baseWidth.toFloat(), naturalWidth.toFloat())
+            ).coerceAtLeast(16f)
+            val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
+            val budgetHeight = baseHeight * AdaptiveOverlaySpec.MAX_BOX_GROWTH
+            val fontPx = BlockTextLayout.fitFontPx(
+                maxFontPx = maxFontPx,
+                minFontPx = minFontPx,
+                budgetHeightPx = budgetHeight
+            ) { candidateFont ->
+                val probe = makeTextPaint(style.textColor, candidateFont, bold = true)
+                buildLayout(
+                    block.translated, probe, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+                ).height + padY * 2f
             }
-            val layout = buildLayout(block.translated, fillPaint, textWidth, maxLines)
+            val fillPaint = makeTextPaint(style.textColor, fontPx, bold = true)
+            val layout = buildLayout(
+                block.translated, fillPaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+            )
             val strokeLayout = if (style.busy && style.strokeWidthDp > 0f) {
-                val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = style.strokeColor
+                val strokePaint = makeTextPaint(style.strokeColor, fontPx, bold = true).apply {
                     this.style = Paint.Style.STROKE
                     strokeWidth = context.dp(style.strokeWidthDp)
                     strokeJoin = Paint.Join.ROUND
-                    isSubpixelText = true
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    textSize = plan.fontPx
                 }
-                buildLayout(block.translated, strokePaint, textWidth, maxLines)
+                buildLayout(
+                    block.translated, strokePaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+                )
             } else {
                 null
             }
-            val boxHeight = max(
-                rectHeight.toFloat(),
-                min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
+            // 예산을 넘더라도 문장 전체가 들어가는 높이로 늘입니다(잘림 없음).
+            val boxHeight = BlockTextLayout.boxHeightFor(
+                layout.height, padY, baseHeight.toFloat()
             )
             items.add(
                 Item(
@@ -2259,25 +2272,58 @@ class CaptureService : Service() {
                     strokeLayout = strokeLayout,
                     padX = padX,
                     padY = padY,
-                    backgroundColor = style.backgroundColor,
+                    // v1.28: 어떤 스타일이든 원문이 비치지 않도록 알파를 100%로 보장합니다.
+                    backgroundColor = style.backgroundColor or 0xFF000000.toInt(),
                     cornerRadiusPx = context.dp(style.cornerDp),
                     adaptive = true
                 )
             )
         }
 
+        /** 세로로 겹치는 오른쪽 이웃 블록 중 가장 가까운 왼쪽 좌표(없으면 null). */
+        private fun rightNeighborLeft(
+            block: TranslatedBlock,
+            blocks: List<TranslatedBlock>
+        ): Int? {
+            val rect = block.rect
+            var nearest: Int? = null
+            for (other in blocks) {
+                if (other === block) continue
+                val o = other.rect
+                if (o.left < rect.right - 1) continue
+                if (o.bottom <= rect.top - eraseMarginPx || o.top >= rect.bottom + eraseMarginPx) {
+                    continue
+                }
+                val current = nearest
+                if (current == null || o.left < current) nearest = o.left
+            }
+            return nearest
+        }
+
+        private fun makeTextPaint(color: Int, textSizePx: Float, bold: Boolean): TextPaint =
+            TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                isSubpixelText = true
+                if (bold) isFakeBoldText = true
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                textSize = textSizePx
+            }
+
+        /**
+         * v1.28: maxLines 제한과 말줄임(…)을 없앴습니다. 문장 전체가 레이아웃에 들어가고,
+         * 상자 높이는 호출 쪽이 [BlockTextLayout.boxHeightFor]로 레이아웃 전체 높이에 맞춥니다.
+         */
         private fun buildLayout(
             text: String,
             paint: TextPaint,
             textWidth: Int,
-            maxLines: Int
+            lineSpacingMult: Float = BlockOverlayStyle.LINE_SPACING_MULT
         ): StaticLayout = StaticLayout.Builder
             .obtain(text, 0, text.length, paint, textWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(lineSpacingExtra, BlockOverlayStyle.LINE_SPACING_MULT)
+            .setLineSpacing(lineSpacingExtra, lineSpacingMult)
             .setIncludePad(false)
-            .setMaxLines(maxLines)
-            .setEllipsize(TextUtils.TruncateAt.END)
+            .setMaxLines(Int.MAX_VALUE)
             .build()
 
         /** 그려진 번역 상자들의 화면 좌표 사각형(화면 변화 감시에서 가릴 칸을 계산할 때 씁니다). */
