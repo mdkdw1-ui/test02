@@ -83,6 +83,12 @@ class CaptureService : Service() {
     // v1.29: 번역 블록마다 작은 창 하나(전체 화면 창 + NOT_TOUCHABLE 은 시스템이 알파를 0.8로 깎음)
     private val blockWindows = ArrayList<BlockWindow>()
     private var blockOverlaySignature = 0L
+    // v1.30: 접근성 서비스가 연결되고 '카드 복사'가 꺼져 있으면 전체 화면 한 창(TYPE_ACCESSIBILITY_OVERLAY)
+    private var accessibilityOverlayView: BlockOverlayView? = null
+    private var lastRenderMode: OverlayRenderMode? = null
+    private val accessibilityStateListener: () -> Unit = {
+        mainHandler.post { onAccessibilityStateChanged() }
+    }
     private var statusView: TextView? = null
 
     /**
@@ -171,6 +177,8 @@ class CaptureService : Service() {
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
                 .getString(KEY_CACHE, null)
         )
+        // v1.30: 접근성 서비스가 켜지고/꺼질 때 번역 상자를 그 모드에 맞게 다시 그립니다.
+        TranslationAccessibilityService.setStateListener(accessibilityStateListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1446,7 +1454,7 @@ class CaptureService : Service() {
             restoreChromeAfterCapture()
             updateBubbleState()
         }
-        if (blockWindows.isNotEmpty()) {
+        if (blockWindows.isNotEmpty() || accessibilityOverlayView != null) {
             clearBlocks()
             hideHistoryPanel()
             showStatus("화면 크기가 바뀌어 번역 상자를 지웠습니다 · 다시 번역해 주세요", autoHideMs = 2_400)
@@ -1756,6 +1764,8 @@ class CaptureService : Service() {
         stopMotionWatch()
         pendingBlockRender = null
         clearBlockWindows()
+        hideAccessibilityOverlay()
+        lastRenderMode = null
         blockOverlaySignature = 0
         lastBlocks = emptyList()
     }
@@ -1794,17 +1804,79 @@ class CaptureService : Service() {
      */
     private fun showBlocks(blocks: List<TranslatedBlock>) {
         if (!::windowManager.isInitialized) return
-        val width = physicalDisplaySize().x
+        val screen = physicalDisplaySize()
+        val width = screen.x
         val styleMode = OverlayStyleModes.normalize(ProjectionHolder.config.overlayStyle)
         val items = planBlockItems(blocks, width, styleMode)
         val signature = blockSignature(items, styleMode)
-        if (signature != blockOverlaySignature || blockWindows.isEmpty()) {
-            rebuildBlockWindows(items)
-            blockOverlaySignature = signature
+        // v1.30: 접근성 서비스 + 카드 복사 꺼짐 → 전체 화면 접근성 창(100% 불투명 + 스크롤 통과).
+        // 그 밖의 경우는 v1.29 블록별 작은 창으로 자동 폴백합니다.
+        val mode = OverlayRenderPolicy.choose(
+            accessibilityRunning = TranslationAccessibilityService.isRunning(),
+            cardCopyEnabled = cardTapEnabled
+        )
+        val modeChanged = lastRenderMode != mode
+        if (mode == OverlayRenderMode.ACCESSIBILITY_OVERLAY) {
+            clearBlockWindows()
+            if (modeChanged || signature != blockOverlaySignature || accessibilityOverlayView == null) {
+                val attached = rebuildAccessibilityOverlay(items, screen.x, screen.y)
+                if (!attached) {
+                    // 접근성 서비스가 순간적으로 끊겼으면 블록별 창으로 자동 폴백합니다.
+                    rebuildBlockWindows(items)
+                    lastRenderMode = OverlayRenderMode.PER_BLOCK_WINDOW
+                    blockOverlaySignature = signature
+                    lastBlocks = blocks
+                    hideStatus()
+                    updateBubbleState()
+                    return
+                }
+            }
+            lastRenderMode = OverlayRenderMode.ACCESSIBILITY_OVERLAY
+        } else {
+            hideAccessibilityOverlay()
+            if (modeChanged || signature != blockOverlaySignature || blockWindows.isEmpty()) {
+                rebuildBlockWindows(items)
+            }
+            lastRenderMode = OverlayRenderMode.PER_BLOCK_WINDOW
         }
+        blockOverlaySignature = signature
         lastBlocks = blocks
         hideStatus()
         updateBubbleState()
+    }
+
+    /** v1.30: 전체 화면 한 창(BlockOverlayView)을 접근성 서비스의 TYPE_ACCESSIBILITY_OVERLAY 창으로 붙입니다. */
+    private fun rebuildAccessibilityOverlay(
+        items: List<BlockItem>,
+        width: Int,
+        height: Int
+    ): Boolean {
+        val service = TranslationAccessibilityService.active() ?: return false
+        val view = BlockOverlayView(this)
+        view.setItems(items)
+        if (!service.showOverlay(view, width, height)) return false
+        accessibilityOverlayView = view
+        return true
+    }
+
+    private fun hideAccessibilityOverlay() {
+        TranslationAccessibilityService.active()?.hideOverlay()
+        accessibilityOverlayView = null
+    }
+
+    /** 접근성 서비스가 연결/해제되면 지금 떠 있는 번역 상자를 새 모드로 다시 그립니다. */
+    private fun onAccessibilityStateChanged() {
+        if (exiting || !::windowManager.isInitialized) return
+        val blocks = lastBlocks
+        if (blocks.isNotEmpty()) {
+            showBlocks(blocks)
+        } else {
+            if (!TranslationAccessibilityService.isRunning()) {
+                accessibilityOverlayView = null
+                lastRenderMode = null
+            }
+            updateBubbleState()
+        }
     }
 
     // ------------------------------------------------------- history (v1.26)
@@ -1935,7 +2007,7 @@ class CaptureService : Service() {
         stopMotionWatch()
         if (capturing || exiting) return
         val anchor = blockAnchorGrid ?: return
-        if (blockWindows.isEmpty()) return
+        if (blockWindows.isEmpty() && accessibilityOverlayView == null) return
         val rects = ArrayList<MotionRect>()
         rects.addAll(blockScreenRects())
         viewScreenRect(statusView)?.let { rects.add(it) }
@@ -2408,6 +2480,92 @@ class CaptureService : Service() {
         }
     }
 
+    /**
+     * v1.30: 접근성 전체 화면 창(`TYPE_ACCESSIBILITY_OVERLAY`)에 모든 번역 상자를 한 번에 그리는 뷰.
+     *
+     * v1.28의 전체 화면 한 창 그리기와 같은 좌표 방식(창의 화면상 원점을 빼서 원문 OCR 좌표와 1:1)을
+     * 쓰되, 이 창은 접근성 서비스의 신뢰 창이라 `FLAG_NOT_TOUCHABLE` 이어도 시스템 alpha 상한(0.8)을
+     * 받지 않아 **100% 불투명**으로 그려지고, 터치·스크롤은 화면 전체에서 아래 앱으로 통과합니다.
+     */
+    private class BlockOverlayView(context: Context) : View(context) {
+        private val items = ArrayList<BlockItem>()
+        private val origin = IntArray(2)
+        private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BlockOverlayStyle.BACKGROUND
+        }
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BlockOverlayStyle.SHADOW
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = BlockOverlayStyle.BORDER
+        }
+        private val cardCornerPx = context.dp(BlockOverlayStyle.CORNER_DP)
+        private val edgePx = context.dp(BlockOverlayStyle.BORDER_DP)
+        private val shadowOffsetPx = context.dp(BlockOverlayStyle.SHADOW_OFFSET_DP)
+        private val shadowSpreadPx = context.dp(BlockOverlayStyle.SHADOW_SPREAD_DP)
+        private val shadowRect = RectF()
+
+        fun setItems(newItems: List<BlockItem>) {
+            items.clear()
+            items.addAll(newItems)
+            invalidate()
+        }
+
+        /** 그려진 번역 상자들의 화면 좌표 사각형(움직임 숨김 마스크 계산용). */
+        fun screenRects(): List<MotionRect> = items.map { item ->
+            MotionRect(
+                kotlin.math.floor(item.box.left.toDouble()).toInt(),
+                kotlin.math.floor(item.box.top.toDouble()).toInt(),
+                kotlin.math.ceil(item.box.right.toDouble()).toInt(),
+                kotlin.math.ceil(item.box.bottom.toDouble()).toInt()
+            )
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            // 창이 상태바 인셋만큼 밀려 있더라도 실제 화면 좌표(원문 OCR 좌표)와 1:1로 맞춥니다.
+            getLocationOnScreen(origin)
+            canvas.save()
+            canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
+            for (item in items) {
+                if (item.adaptive) {
+                    boxPaint.color = item.backgroundColor
+                    canvas.drawRoundRect(
+                        item.box, item.cornerRadiusPx, item.cornerRadiusPx, boxPaint
+                    )
+                } else {
+                    drawSoftShadow(canvas, item.box)
+                    boxPaint.color = BlockOverlayStyle.BACKGROUND
+                    canvas.drawRoundRect(item.box, cardCornerPx, cardCornerPx, boxPaint)
+                    borderPaint.strokeWidth = edgePx
+                    canvas.drawRoundRect(item.box, cardCornerPx, cardCornerPx, borderPaint)
+                }
+                canvas.save()
+                canvas.translate(item.box.left + item.padX, item.box.top + item.padY)
+                item.strokeLayout?.draw(canvas)
+                item.layout.draw(canvas)
+                canvas.restore()
+            }
+            canvas.restore()
+        }
+
+        private fun drawSoftShadow(canvas: Canvas, box: RectF) {
+            val baseAlpha = Color.alpha(BlockOverlayStyle.SHADOW)
+            if (baseAlpha <= 0) return
+            val rgb = BlockOverlayStyle.SHADOW and 0x00FFFFFF
+            for (layer in BlockOverlayStyle.SHADOW_LAYERS downTo 1) {
+                val grow = shadowSpreadPx * layer
+                shadowRect.set(box)
+                shadowRect.inset(-grow, -grow)
+                shadowRect.offset(0f, shadowOffsetPx * (1f + layer * 0.2f))
+                shadowPaint.color = rgb or ((baseAlpha / (layer + 1)) shl 24)
+                val radius = cardCornerPx + grow
+                canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
+            }
+        }
+    }
+
     /** v1.29: 블록 하나를 담을 작은 SAW 창의 LayoutParams. */
     private fun blockWindowParams(
         left: Int,
@@ -2448,7 +2606,13 @@ class CaptureService : Service() {
     }
 
     /** 지금 떠 있는 번역 창들의 화면 사각형(화면 변화 감시에서 가릴 칸 계산용). */
-    private fun blockScreenRects(): List<MotionRect> = blockWindows.map { it.screenRect }
+    private fun blockScreenRects(): List<MotionRect> {
+        val overlay = accessibilityOverlayView
+        if (lastRenderMode == OverlayRenderMode.ACCESSIBILITY_OVERLAY && overlay != null) {
+            return overlay.screenRects()
+        }
+        return blockWindows.map { it.screenRect }
+    }
 
     private fun blockSignature(items: List<BlockItem>, styleMode: String): Long {
         var hash = styleMode.hashCode().toLong()
@@ -2496,9 +2660,11 @@ class CaptureService : Service() {
         blockWindows.clear()
     }
 
-    /** v1.29: '카드 복사' 설정을 바꾸면 지금 떠 있는 블록 창들의 탭 처리를 갱신합니다. */
+    /** v1.30: '카드 복사' 설정을 바꾸면 블록 창 탭 처리와 렌더 방식(접근성/블록 창)을 함께 갱신합니다. */
     private fun refreshBlockTapEnabled() {
         for (window in blockWindows) window.view.tapEnabled = cardTapEnabled
+        val blocks = lastBlocks
+        if (blocks.isNotEmpty()) showBlocks(blocks)
     }
 
     // ------------------------------------------------------- result panel
@@ -2628,7 +2794,10 @@ class CaptureService : Service() {
         pinned = false
         hideHistoryPanel()
         clearBlockWindows()
+        hideAccessibilityOverlay()
+        lastRenderMode = null
         blockOverlaySignature = 0
+        TranslationAccessibilityService.setStateListener(null)
         persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         hideStatus()
@@ -2666,7 +2835,10 @@ class CaptureService : Service() {
         mainHandler.removeCallbacks(bubbleTapRunnable)
         hideHistoryPanel()
         clearBlockWindows()
+        hideAccessibilityOverlay()
+        lastRenderMode = null
         blockOverlaySignature = 0
+        TranslationAccessibilityService.setStateListener(null)
         persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         releaseScreenRefresh()

@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var heroActionView: TextView
     private lateinit var heroDotView: View
     private lateinit var heroCacheView: TextView
+    private lateinit var accessibilityStatusView: TextView
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -93,6 +94,34 @@ class MainActivity : Activity() {
 
         // ------------------------------------------------------------ 히어로
         page.addView(buildHero(config))
+
+        // ------------------------------------------------------------ 접근성 오버레이 (v1.30)
+        val accessibilityCard = addCard(
+            page,
+            OverlayRenderPolicy.ACCESSIBILITY_CARD_TITLE,
+            OverlayRenderPolicy.ACCESSIBILITY_CARD_SUBTITLE
+        )
+        accessibilityStatusView = TextView(this).apply {
+            text = "상태: ${OverlayRenderPolicy.accessibilityStatusLabel(TranslationAccessibilityService.isRunning())}"
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            setTextColor(SettingsLayoutSpec.TITLE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dpInt(8f), 0, 0)
+        }
+        accessibilityCard.addView(accessibilityStatusView)
+        accessibilityCard.addView(actionRow(
+            primary = { openAccessibilitySettings() },
+            secondary = { openAppDetailsSettings() },
+            primaryLabel = "접근성 설정 열기",
+            secondaryLabel = "앱 정보 열기"
+        ))
+        accessibilityCard.addView(TextView(this).apply {
+            text = OverlayRenderPolicy.ACCESSIBILITY_GUIDE
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setLineSpacing(dp(2f), 1f)
+            setPadding(0, dpInt(8f), 0, 0)
+        })
 
         // ------------------------------------------------------------ 언어
         val langCard = addCard(
@@ -529,6 +558,36 @@ class MainActivity : Activity() {
         heroCacheView.text = SettingsStatus.cacheLabel(TranslationClient.cacheSize())
         heroDetailView.text = banner.detail
         heroActionView.text = banner.actionLabel
+        if (::accessibilityStatusView.isInitialized) {
+            accessibilityStatusView.text =
+                "상태: ${OverlayRenderPolicy.accessibilityStatusLabel(TranslationAccessibilityService.isRunning())}"
+        }
+    }
+
+    /** v1.30: 접근성 서비스 설정 화면을 엽니다. */
+    private fun openAccessibilitySettings() {
+        runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            .onFailure {
+                if (::resultView.isInitialized) {
+                    resultView.text = "접근성 설정 화면을 열지 못했습니다."
+                }
+            }
+    }
+
+    /** v1.30: 앱 정보 화면(제한된 설정 허용을 찾는 곳)을 엽니다. */
+    private fun openAppDetailsSettings() {
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }.onFailure {
+            if (::resultView.isInitialized) {
+                resultView.text = "앱 정보 화면을 열지 못했습니다."
+            }
+        }
     }
 
     private fun currentConfigOrNull(): TranslationConfig? {
