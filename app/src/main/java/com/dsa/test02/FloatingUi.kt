@@ -6,10 +6,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.SystemClock
@@ -23,15 +25,15 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.32"
-    const val VERSION_CODE = 132
+    const val VERSION_NAME = "1.33"
+    const val VERSION_CODE = 133
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
     const val HEADER_TITLE = NAME
     const val HEADER_SUBTITLE = "화면 글자 인식 + 자동 번역"
 
-    /** 메인 화면 제목: `My 화면번역 v1.32` */
+    /** 메인 화면 제목: `My 화면번역 v1.33` */
     fun titleWithVersion(): String = "$NAME v$VERSION_NAME"
 }
 
@@ -46,7 +48,7 @@ object FloatingUiSpec {
     const val BUBBLE_EDGE_SNAP_DP = 16
     const val BUBBLE_DRAG_SLOP_DP = 8
 
-    const val MENU_WIDTH_DP = 210
+    const val MENU_WIDTH_DP = 224
     const val MENU_CORNER_DP = 22
     const val MENU_ROW_HEIGHT_DP = 44
     const val MENU_GAP_DP = 10
@@ -69,6 +71,24 @@ object FloatingUiSpec {
     val COL_IDLE: Int = 0x80FFFFFF.toInt()
     val COL_OVERLAY_BG: Int = 0xE0141A26.toInt()
     val COL_OVERLAY_STROKE: Int = 0x38FFFFFF
+
+    // v1.33: 화면 고급화 팔레트 — 패널 그라데이션·그림자 여백·상태별 강조색
+    val COL_INDIGO_DEEP: Int = 0xFF4338CA.toInt()
+    val COL_BLUE_DEEP: Int = 0xFF2563EB.toInt()
+    val COL_VIOLET: Int = 0xFF7C3AED.toInt()
+    val COL_MAGENTA: Int = 0xFFC026D3.toInt()
+    val COL_TEAL: Int = 0xFF0D9488.toInt()
+    val COL_EMERALD: Int = 0xFF059669.toInt()
+    val COL_AMBER: Int = 0xFFD97706.toInt()
+    val COL_ORANGE: Int = 0xFFEA580C.toInt()
+
+    /** v1.33: 플로팅 패널(메뉴·기록·결과)의 다크 글래스 세로 그라데이션. */
+    val COL_PANEL_TOP: Int = 0xF51B2336.toInt()
+    val COL_PANEL_BOTTOM: Int = 0xF5111726.toInt()
+    val COL_PANEL_STROKE: Int = 0x33FFFFFF
+
+    /** v1.33: 패널 그림자가 창 밖으로 잘리지 않도록 두는 바깥 여백(dp). */
+    const val PANEL_SHADOW_PAD_DP = 14
 
     enum class BubbleState { IDLE, READY, WORKING }
 
@@ -191,6 +211,57 @@ object MenuStyle {
     fun summary(engine: String, sourceLang: String, targetLang: String): String =
         SettingsStatus.engineShortLabel(engine) + " · " +
             SettingsStatus.languageLabel(sourceLang, targetLang)
+
+    // ---------------------------------------------------------- v1.33 상태 칩
+
+    /** 상태 칩 배경(반투명 상태색). */
+    fun statusChipBg(state: FloatingUiSpec.BubbleState): Int = when (state) {
+        FloatingUiSpec.BubbleState.READY -> 0x333DDC97
+        FloatingUiSpec.BubbleState.WORKING -> 0x33FFC24B
+        FloatingUiSpec.BubbleState.IDLE -> 0x22FFFFFF
+    }
+
+    /** 상태 칩 테두리(조금 진한 같은 계열). */
+    fun statusChipStroke(state: FloatingUiSpec.BubbleState): Int = when (state) {
+        FloatingUiSpec.BubbleState.READY -> 0x883DDC97.toInt()
+        FloatingUiSpec.BubbleState.WORKING -> 0x88FFC24B.toInt()
+        FloatingUiSpec.BubbleState.IDLE -> 0x44FFFFFF
+    }
+
+    /** 상태 칩 글자색 — 어두운 패널 위에서 4.5:1 이상 읽히는 밝은 색. */
+    fun statusChipText(state: FloatingUiSpec.BubbleState): Int = when (state) {
+        FloatingUiSpec.BubbleState.READY -> 0xFF7DF0BE.toInt()
+        FloatingUiSpec.BubbleState.WORKING -> 0xFFFFD66B.toInt()
+        FloatingUiSpec.BubbleState.IDLE -> 0xFFD5DDEB.toInt()
+    }
+
+    /** 반투명 [fg] 를 불투명 [bg] 위에 알파 합성한 불투명 색(대비 검증용). */
+    fun compositeOver(fg: Int, bg: Int): Int {
+        val a = ((fg ushr 24) and 0xFF) / 255f
+        val inv = 1f - a
+        val r = (((fg ushr 16) and 0xFF) * a + ((bg ushr 16) and 0xFF) * inv).toInt().coerceIn(0, 255)
+        val g = (((fg ushr 8) and 0xFF) * a + ((bg ushr 8) and 0xFF) * inv).toInt().coerceIn(0, 255)
+        val b = ((fg and 0xFF) * a + (bg and 0xFF) * inv).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+}
+
+/**
+ * v1.33: 메인 화면 히어로 카드의 브랜드 그라데이션 값.
+ * 흰 글자가 그라데이션 어느 지점에서도 읽히도록(4.5:1 이상) 짙은 인디고~블루로 맞춥니다.
+ */
+object HeroStyle {
+    val START: Int = 0xFF4F46E5.toInt()
+    val MID: Int = 0xFF4338CA.toInt()
+    val END: Int = 0xFF2563EB.toInt()
+    val GLOW: Int = 0x332CB2F8
+    val PANEL_BG: Int = 0x33101422
+    val PANEL_STROKE: Int = 0x26FFFFFF
+    const val CORNER_DP = 24
+
+    /** 흰 글자와 이 색의 명암비(1~21). */
+    fun whiteContrast(color: Int): Double =
+        BlockOverlayStyle.contrastRatio(0xFFFFFFFF.toInt(), color)
 }
 
 /**
@@ -260,6 +331,131 @@ internal fun gradientDrawable(
     cornerRadius = radiusPx
 }
 
+/** v1.33: 누른 표시(잔물결)가 있는 그라데이션 배경 — 주요 버튼용. */
+internal fun gradientRippleBackground(
+    startColor: Int = FloatingUiSpec.COL_INDIGO,
+    endColor: Int = FloatingUiSpec.COL_SKY,
+    radiusPx: Float = 0f,
+    rippleColor: Int = 0x40FFFFFF
+): RippleDrawable {
+    val content = gradientDrawable(startColor, endColor, radiusPx)
+    return RippleDrawable(ColorStateList.valueOf(rippleColor), content, null)
+}
+
+/** v1.33: 다크 글래스 패널 배경(세로 그라데이션 + 얇은 테두리). */
+internal fun Context.panelBackground(
+    radiusPx: Float,
+    topColor: Int = FloatingUiSpec.COL_PANEL_TOP,
+    bottomColor: Int = FloatingUiSpec.COL_PANEL_BOTTOM,
+    strokeColor: Int = FloatingUiSpec.COL_PANEL_STROKE,
+    strokePx: Float = dp(1f)
+): GradientDrawable = GradientDrawable(
+    GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(topColor, bottomColor)
+).apply {
+    gradientType = GradientDrawable.LINEAR_GRADIENT
+    cornerRadius = radiusPx
+    if (strokePx > 0f) setStroke(strokePx.toInt().coerceAtLeast(1), strokeColor)
+}
+
+/** v1.33: 작은 상태 점(원형, 필요하면 얇은 링). TextView 의 compoundDrawable 로도 씁니다. */
+internal fun Context.statusDotDrawable(
+    color: Int,
+    sizePx: Int = dpInt(9f),
+    ringColor: Int = Color.TRANSPARENT,
+    ringPx: Float = 0f
+): GradientDrawable = GradientDrawable().apply {
+    shape = GradientDrawable.OVAL
+    setColor(color)
+    if (ringPx > 0f && ringColor != Color.TRANSPARENT) {
+        setStroke(ringPx.toInt().coerceAtLeast(1), ringColor)
+    }
+    setSize(sizePx, sizePx)
+    setBounds(0, 0, sizePx, sizePx)
+}
+
+/**
+ * v1.33: 히어로 카드 배경 — 3색 브랜드 그라데이션 + 오른쪽 위 은은한 스카이 글로우 +
+ * 안쪽 하이라이트 테두리. GradientDrawable 하나로는 다층 효과를 낼 수 없어 직접 그립니다.
+ */
+class HeroBackgroundDrawable(
+    private val radiusPx: Float,
+    private val borderPx: Float = 1f
+) : Drawable() {
+    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x40FFFFFF
+    }
+    private val rect = RectF()
+    private val clipPath = Path()
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        if (b.isEmpty) return
+        rect.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat())
+        basePaint.shader = LinearGradient(
+            b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(),
+            intArrayOf(HeroStyle.START, HeroStyle.MID, HeroStyle.END),
+            floatArrayOf(0f, 0.48f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radiusPx, radiusPx, basePaint)
+        basePaint.shader = null
+
+        // 오른쪽 위 부드러운 스카이 글로우
+        clipPath.reset()
+        clipPath.addRoundRect(rect, radiusPx, radiusPx, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(clipPath)
+        glowPaint.shader = RadialGradient(
+            b.left + b.width() * 0.88f, b.top + b.height() * 0.06f,
+            b.width() * 0.72f,
+            intArrayOf(HeroStyle.GLOW, 0x002CB2F8),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(rect, glowPaint)
+        glowPaint.shader = null
+        // 아래쪽 살짝 어두운 깊이감
+        glowPaint.shader = LinearGradient(
+            b.left.toFloat(), b.bottom - b.height() * 0.45f,
+            b.left.toFloat(), b.bottom.toFloat(),
+            intArrayOf(0x00000000, 0x1F0B1020),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(rect, glowPaint)
+        glowPaint.shader = null
+        canvas.restore()
+
+        // 안쪽 얇은 하이라이트 테두리
+        borderPaint.strokeWidth = borderPx
+        val inset = borderPx / 2f
+        rect.inset(inset, inset)
+        canvas.drawRoundRect(rect, (radiusPx - inset).coerceAtLeast(0f),
+            (radiusPx - inset).coerceAtLeast(0f), borderPaint)
+        rect.inset(-inset, -inset)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        basePaint.alpha = alpha
+        glowPaint.alpha = alpha
+        borderPaint.alpha = alpha
+        invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+        basePaint.colorFilter = colorFilter
+        glowPaint.colorFilter = colorFilter
+        borderPaint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
 // ------------------------------------------------------------ bubble view
 
 /**
@@ -294,6 +490,7 @@ class TranslateBubbleView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
     private val pressedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x1FFFFFFF }
+    private val stateRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val cardRect = RectF()
 
     var state: FloatingUiSpec.BubbleState = FloatingUiSpec.BubbleState.IDLE
@@ -324,6 +521,20 @@ class TranslateBubbleView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == View.VISIBLE && state == FloatingUiSpec.BubbleState.WORKING) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun setVisibility(visibility: Int) {
+        super.setVisibility(visibility)
+        if (visibility == View.VISIBLE && state == FloatingUiSpec.BubbleState.WORKING) {
+            postInvalidateOnAnimation()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val size = minOf(width, height).toFloat()
@@ -341,6 +552,14 @@ class TranslateBubbleView(context: Context) : View(context) {
             Shader.TileMode.CLAMP
         )
         canvas.drawCircle(cx, cy + size * 0.02f, r + haloPad, circlePaint)
+
+        // 1.5) v1.33: 상태가 살아 있으면 은은한 상태색 링(준비됨=초록, 번역 중=호박)
+        if (state != FloatingUiSpec.BubbleState.IDLE) {
+            val stateColor = FloatingUiSpec.badgeColor(state)
+            stateRingPaint.strokeWidth = size * 0.024f
+            stateRingPaint.color = (stateColor and 0x00FFFFFF) or 0x66000000
+            canvas.drawCircle(cx, cy, r + size * 0.036f, stateRingPaint)
+        }
 
         // 2) 그라데이션 본체
         circlePaint.shader = LinearGradient(
@@ -394,7 +613,10 @@ class TranslateBubbleView(context: Context) : View(context) {
             val ringRect = RectF(cx - r, cy - r, cx + r, cy + r)
             canvas.drawArc(ringRect, angle, 96f, false, spinnerPaint)
             canvas.drawArc(ringRect, angle + 180f, 48f, false, spinnerPaint)
-            postInvalidateOnAnimation()
+            // v1.33: 캡처 중 숨겨진 버튼(window INVISIBLE)까지 매 프레임 다시 그리지 않게 합니다.
+            if (isAttachedToWindow && visibility == View.VISIBLE && windowVisibility == View.VISIBLE) {
+                postInvalidateOnAnimation()
+            }
         }
 
         // 7) 눌림/메뉴 열림 표시

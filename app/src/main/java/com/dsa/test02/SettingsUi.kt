@@ -207,4 +207,45 @@ object SettingsLayoutSpec {
 
     /** 배경 위 카드 글자 명암비(월등히 읽히는지 확인용). */
     fun contrast(a: Int, b: Int): Double = BlockOverlayStyle.contrastRatio(a, b)
+
+    // ---------------------------------------------------------- v1.33 고급화 값
+
+    /** 히어로 카드 모서리(dp). */
+    const val HERO_RADIUS_DP = 24
+
+    /** 상태 문구 색(흰 카드 위에서 4.5:1 이상). */
+    val OK: Int = 0xFF0F7A52.toInt()
+    val WARN: Int = 0xFF9A5B00.toInt()
+
+    /** 입력칸 배경(포커스 전/후). */
+    val FIELD_BG: Int = 0xFFF7F9FE.toInt()
+    val FIELD_BG_FOCUS: Int = 0xFFFFFFFF.toInt()
+
+    /** 카드·히어로·버튼 그림자 높이(dp). */
+    const val CARD_ELEVATION_DP = 3f
+    const val HERO_ELEVATION_DP = 8f
+    const val BUTTON_ELEVATION_DP = 2f
+
+    /** 카드 제목 앞 강조 막대 크기(dp). */
+    const val ACCENT_BAR_WIDTH_DP = 4
+    const val ACCENT_BAR_HEIGHT_DP = 16
+}
+
+
+/**
+ * v1.33: 설정 카드마다 제목 앞에 두는 작은 그라데이션 강조 막대 색.
+ * 같은 브랜드 계열 안에서 섹션을 색으로 구분합니다.
+ */
+object SettingsPalette {
+    val LANGUAGE: Pair<Int, Int> = FloatingUiSpec.COL_INDIGO to FloatingUiSpec.COL_SKY
+    val ACCESSIBILITY: Pair<Int, Int> = FloatingUiSpec.COL_TEAL to FloatingUiSpec.COL_EMERALD
+    val OVERLAY: Pair<Int, Int> = FloatingUiSpec.COL_VIOLET to FloatingUiSpec.COL_MAGENTA
+    val ENGINE: Pair<Int, Int> = FloatingUiSpec.COL_INDIGO_DEEP to FloatingUiSpec.COL_BLUE_DEEP
+    val AI: Pair<Int, Int> = FloatingUiSpec.COL_VIOLET to FloatingUiSpec.COL_BLUE_DEEP
+    val ADVANCED: Pair<Int, Int> = FloatingUiSpec.COL_AMBER to FloatingUiSpec.COL_ORANGE
+    val TOOLS: Pair<Int, Int> = FloatingUiSpec.COL_BLUE_DEEP to FloatingUiSpec.COL_SKY
+
+    val all: List<Pair<Int, Int>> = listOf(
+        LANGUAGE, ACCESSIBILITY, OVERLAY, ENGINE, AI, ADVANCED, TOOLS
+    )
 }

@@ -55,6 +55,27 @@ class TranslationHistory(private val capacity: Int = DEFAULT_CAPACITY) {
     /** 최신이 앞에 오는 목록 사본. */
     fun entries(): List<Entry> = ArrayList(items)
 
+    /**
+     * v1.33: 기록 패널의 필터 칩(전체 / 원문 위치 / 전체 화면).
+     * 창이 포커스를 받지 않는 오버레이라 키보드 검색 대신 종류별 필터로 빠르게 좁혀 봅니다.
+     */
+    enum class Filter(val label: String) {
+        ALL("전체"),
+        BLOCKS("원문 위치"),
+        TEXT("전체 화면")
+    }
+
+    /** [filter] 종류에 맞는 기록만 최신순으로 돌려줍니다. */
+    fun entries(filter: Filter): List<Entry> = when (filter) {
+        Filter.ALL -> ArrayList(items)
+        Filter.BLOCKS -> items.filter { it.kind == Kind.BLOCKS }
+        Filter.TEXT -> items.filter { it.kind == Kind.TEXT }
+    }
+
+    /** v1.33: 패널의 '전체 복사' — 보이는 기록의 번역문을 빈 줄로 이어 돌려줍니다. */
+    fun allTranslatedText(filter: Filter = Filter.ALL, separator: String = "\n\n"): String =
+        entries(filter).joinToString(separator) { it.translated }.trim()
+
     fun newest(): Entry? = items.firstOrNull()
 
     /** 블록 번역을 기억합니다. 빈 결과는 무시합니다. */

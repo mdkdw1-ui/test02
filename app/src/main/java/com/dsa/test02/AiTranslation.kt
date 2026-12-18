@@ -223,10 +223,8 @@ object AiTranslator {
             }
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (connection.responseCode !in 200..299) return null
-            AiTranslation.parseResponse(
-                provider,
-                connection.inputStream.bufferedReader().readText()
-            )
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            AiTranslation.parseResponse(provider, body)
         } catch (e: Exception) {
             null
         } finally {

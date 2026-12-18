@@ -106,9 +106,9 @@ object MicrosoftEdgeTranslator {
     private fun readBody(connection: HttpURLConnection): String {
         val stream: InputStream = connection.inputStream
         return if (connection.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
-            GZIPInputStream(stream).bufferedReader().readText()
+            GZIPInputStream(stream).bufferedReader(Charsets.UTF_8).use { it.readText() }
         } else {
-            stream.bufferedReader().readText()
+            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         }
     }
 }

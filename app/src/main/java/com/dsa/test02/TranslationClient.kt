@@ -479,10 +479,11 @@ object TranslationClient {
 
     private fun readBody(connection: HttpURLConnection): String {
         val stream: InputStream = connection.inputStream
+        // v1.33: 스트림을 닫아(gzip 디코더 포함) 연결 해제 뒤 버퍼가 남지 않게 합니다.
         return if (connection.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
-            GZIPInputStream(stream).bufferedReader().readText()
+            GZIPInputStream(stream).bufferedReader(Charsets.UTF_8).use { it.readText() }
         } else {
-            stream.bufferedReader().readText()
+            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         }
     }
 }

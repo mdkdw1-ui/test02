@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
@@ -100,7 +101,11 @@ class TranslationAccessibilityService : AccessibilityService() {
             val removed = runCatching { wm.removeViewImmediate(view) }.isSuccess
             if (!removed) runCatching { wm.removeView(view) }
         } else {
-            runCatching { wm.removeView(view) }
+            // v1.33: 다른 스레드에서 불려도 반드시 메인 스레드에서 즉시 뗍니다.
+            Handler(Looper.getMainLooper()).post {
+                val removed = runCatching { wm.removeViewImmediate(view) }.isSuccess
+                if (!removed) runCatching { wm.removeView(view) }
+            }
         }
     }
 

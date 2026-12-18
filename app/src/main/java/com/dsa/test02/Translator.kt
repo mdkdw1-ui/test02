@@ -74,10 +74,17 @@ object Translator {
             )
         }
 
-    /** 서비스가 뜰 때 미리 모델을 올려 첫 캡처의 지연을 줄입니다. */
+    @Volatile
+    private var preloaded = false
+
+    /** 서비스가 뜰 때 미리 모델을 올려 첫 캡처의 지연을 줄입니다. 한 번만 실행합니다. */
     fun preload() {
+        if (preloaded) return
+        preloaded = true
         Thread({
-            listOf(chineseRecognizer, japaneseRecognizer, koreanRecognizer, latinRecognizer).size
+            runCatching {
+                listOf(chineseRecognizer, japaneseRecognizer, koreanRecognizer, latinRecognizer).size
+            }
             Unit
         }, "ocr-preload").start()
     }
@@ -152,7 +159,12 @@ object Translator {
             return
         }
         var settled = false
-        candidates[index].process(image)
+        // v1.33: process() 가 동기 예외를 던져도(닫힌 인식기 등) 다음 후보로 넘어가게 감쌉니다.
+        val task = runCatching { candidates[index].process(image) }.getOrElse {
+            tryRecognize(candidates, index + 1, image, done)
+            return
+        }
+        task
             .addOnSuccessListener { text ->
                 if (settled) return@addOnSuccessListener
                 settled = true
@@ -176,7 +188,11 @@ object Translator {
             return
         }
         var settled = false
-        candidates[index].process(image)
+        val task = runCatching { candidates[index].process(image) }.getOrElse {
+            tryRecognizeText(candidates, index + 1, image, done)
+            return
+        }
+        task
             .addOnSuccessListener { text ->
                 if (settled) return@addOnSuccessListener
                 settled = true

@@ -3,7 +3,9 @@ package com.dsa.test02
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.view.View
@@ -89,7 +92,8 @@ class MainActivity : Activity() {
                 dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()),
                 dpInt(28f)
             )
-            setBackgroundColor(SettingsLayoutSpec.SCREEN_BG)
+            // v1.33: 아주 옅은 세로 그라데이션 배경으로 카드가 떠 보이게 합니다.
+            background = screenGradient()
         }
 
         // ------------------------------------------------------------ 히어로
@@ -99,12 +103,14 @@ class MainActivity : Activity() {
         val accessibilityCard = addCard(
             page,
             OverlayRenderPolicy.ACCESSIBILITY_CARD_TITLE,
-            OverlayRenderPolicy.ACCESSIBILITY_CARD_SUBTITLE
+            OverlayRenderPolicy.ACCESSIBILITY_CARD_SUBTITLE,
+            SettingsPalette.ACCESSIBILITY
         )
         accessibilityStatusView = TextView(this).apply {
-            text = "상태: ${OverlayRenderPolicy.accessibilityStatusLabel(TranslationAccessibilityService.isRunning())}"
+            val enabled = TranslationAccessibilityService.isRunning()
+            text = "상태: ${OverlayRenderPolicy.accessibilityStatusLabel(enabled)}"
             textSize = SettingsLayoutSpec.CARD_BODY_SP
-            setTextColor(SettingsLayoutSpec.TITLE)
+            setTextColor(if (enabled) SettingsLayoutSpec.OK else SettingsLayoutSpec.WARN)
             setTypeface(typeface, Typeface.BOLD)
             setPadding(0, dpInt(8f), 0, 0)
         }
@@ -127,7 +133,8 @@ class MainActivity : Activity() {
         val langCard = addCard(
             page,
             "언어",
-            "화면 원문 언어는 OCR 인식기 선택에, 번역 언어는 결과 언어에 쓰입니다."
+            "화면 원문 언어는 OCR 인식기 선택에, 번역 언어는 결과 언어에 쓰입니다.",
+            SettingsPalette.LANGUAGE
         )
         langCard.addView(fieldLabel("화면 원문 언어 (OCR)"))
         sourceSpinner = buildSpinner(
@@ -150,7 +157,8 @@ class MainActivity : Activity() {
         val overlayCard = addCard(
             page,
             OverlayStyleSetting.TITLE,
-            OverlayStyleSetting.SUBTITLE
+            OverlayStyleSetting.SUBTITLE,
+            SettingsPalette.OVERLAY
         )
         val overlayNote = TextView(this).apply {
             text = OverlayStyleSetting.description(config.overlayStyle)
@@ -179,7 +187,8 @@ class MainActivity : Activity() {
         val engineCard = addCard(
             page,
             "번역 엔진",
-            "자동은 로컬 → Edge 무료 → MyMemory 순서로 시도합니다. 키·결제는 필요 없습니다."
+            "자동은 로컬 → Edge 무료 → MyMemory 순서로 시도합니다. 키·결제는 필요 없습니다.",
+            SettingsPalette.ENGINE
         )
         engineSpinner = buildSpinner(
             TranslationEngines.all,
@@ -207,7 +216,8 @@ class MainActivity : Activity() {
         val aiCard = addCard(
             page,
             "AI 번역 (선택)",
-            "무료 티어 키만 넣으면 사용합니다. 키가 비어 있으면 무료 엔진으로 넘어갑니다."
+            "무료 티어 키만 넣으면 사용합니다. 키가 비어 있으면 무료 엔진으로 넘어갑니다.",
+            SettingsPalette.AI
         )
         aiProviderSpinner = buildSpinner(
             AiProviders.all,
@@ -254,7 +264,8 @@ class MainActivity : Activity() {
         val advancedCard = addCard(
             page,
             "고급 · 사용자 서버 / 바이두",
-            "직접 만든 번역 서버(MyMemory 형식)나 바이두 오픈플랫폼을 쓸 때만 채우세요."
+            "직접 만든 번역 서버(MyMemory 형식)나 바이두 오픈플랫폼을 쓸 때만 채우세요.",
+            SettingsPalette.ADVANCED
         )
         advancedCard.addView(fieldLabel("사용자 번역 서버 주소"))
         endpointView = textField("https://... (MyMemory 형식 q, langpair)", config.endpoint)
@@ -269,13 +280,15 @@ class MainActivity : Activity() {
         val toolsCard = addCard(
             page,
             "도구 · 확인",
-            "설정을 바꾼 뒤 저장하고, 엔진이 실제로 동작하는지 바로 확인할 수 있습니다."
+            "설정을 바꾼 뒤 저장하고, 엔진이 실제로 동작하는지 바로 확인할 수 있습니다.",
+            SettingsPalette.TOOLS
         )
         partialView = CheckBox(this).apply {
             text = "부분 화면만 (가운데 영역)"
             isChecked = prefs.getBoolean("partial", false)
             setTextColor(SettingsLayoutSpec.TITLE)
             textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
         }
         toolsCard.addView(partialView)
         toolsCard.addView(actionRow(
@@ -297,14 +310,20 @@ class MainActivity : Activity() {
         resultView = TextView(this).apply {
             text = "플로팅 버튼을 누르고 화면 공유를 허용한 뒤, 번역할 화면으로 이동하세요."
             textSize = SettingsLayoutSpec.CARD_BODY_SP
-            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setTextColor(SettingsLayoutSpec.TITLE)
             setTextIsSelectable(true)
-            setPadding(0, dpInt(8f), 0, 0)
+            setPadding(dpInt(12f), dpInt(10f), dpInt(12f), dpInt(10f))
+            background = roundedBackground(0xFFF4F7FE.toInt(), dp(12f), 0xFFDCE6F8.toInt(), dp(1f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpInt(10f) }
         }
         toolsCard.addView(resultView)
 
         setContentView(ScrollView(this).apply {
-            setBackgroundColor(SettingsLayoutSpec.SCREEN_BG)
+            background = screenGradient()
+            isFillViewport = true
             addView(page)
         })
         refreshStatus()
@@ -317,12 +336,9 @@ class MainActivity : Activity() {
     private fun buildHero(config: TranslationConfig): View {
         val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = gradientDrawable(
-                FloatingUiSpec.COL_INDIGO,
-                FloatingUiSpec.COL_SKY,
-                dp(SettingsLayoutSpec.CARD_RADIUS_DP.toFloat())
-            )
-            elevation = dp(6f)
+            // v1.33: 3색 브랜드 그라데이션 + 스카이 글로우 + 하이라이트 테두리
+            background = HeroBackgroundDrawable(dp(HeroStyle.CORNER_DP.toFloat()), dp(1f))
+            elevation = dp(SettingsLayoutSpec.HERO_ELEVATION_DP)
             setPadding(dpInt(20f), dpInt(20f), dpInt(20f), dpInt(18f))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -337,34 +353,38 @@ class MainActivity : Activity() {
                 textSize = SettingsLayoutSpec.HERO_TITLE_SP
                 setTextColor(0xFFFFFFFF.toInt())
                 setTypeface(typeface, Typeface.BOLD)
+                letterSpacing = 0.01f
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(context).apply {
                 text = "v${AppBrand.VERSION_NAME}"
                 textSize = SettingsLayoutSpec.CAPTION_SP
                 setTextColor(0xFFFFFFFF.toInt())
-                setPadding(dpInt(9f), dpInt(3f), dpInt(9f), dpInt(3f))
-                background = roundedBackground(0x2EFFFFFF, dp(10f))
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dpInt(10f), dpInt(4f), dpInt(10f), dpInt(4f))
+                background = roundedBackground(0x33FFFFFF, dp(12f), 0x4DFFFFFF, dp(1f))
             })
         })
         hero.addView(TextView(this).apply {
             text = AppBrand.HEADER_SUBTITLE
             textSize = SettingsLayoutSpec.HERO_SUB_SP
-            setTextColor(0xCCFFFFFF.toInt())
-            setPadding(0, dpInt(3f), 0, dpInt(12f))
+            setTextColor(0xD9FFFFFF.toInt())
+            setPadding(0, dpInt(4f), 0, dpInt(14f))
         })
 
-        // 상태 패널: 엔진 · 언어 · 화면 공유 · 캐시
+        // 상태 패널: 그라데이션 위에서 글자가 더 또렷하도록 어두운 반투명 유리 패널
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(0x24FFFFFF, dp(16f))
+            background = roundedBackground(
+                HeroStyle.PANEL_BG, dp(16f), HeroStyle.PANEL_STROKE, dp(1f)
+            )
             setPadding(dpInt(14f), dpInt(12f), dpInt(14f), dpInt(12f))
         }
         heroDotView = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 dpInt(SettingsLayoutSpec.STATUS_DOT_DP.toFloat()),
                 dpInt(SettingsLayoutSpec.STATUS_DOT_DP.toFloat())
-            ).apply { marginEnd = dpInt(7f) }
-            background = roundedBackground(FloatingUiSpec.COL_SKY, dp(20f))
+            ).apply { marginEnd = dpInt(8f) }
+            background = statusDotDrawable(FloatingUiSpec.COL_SKY, dpInt(11f), 0x80FFFFFF.toInt(), dp(1.5f))
         }
         heroCaptureView = TextView(this).apply {
             text = SettingsStatus.captureLabel(SettingsStatus.CaptureState.NEEDS_PERMISSION)
@@ -384,7 +404,7 @@ class MainActivity : Activity() {
         heroDetailView = TextView(this).apply {
             text = SettingsStatus.detail(SettingsStatus.CaptureState.NEEDS_PERMISSION)
             textSize = SettingsLayoutSpec.CAPTION_SP
-            setTextColor(0xD9FFFFFF.toInt())
+            setTextColor(0xE6FFFFFF.toInt())
             setPadding(dpInt(2f), dpInt(8f), 0, 0)
         }
         panel.addView(heroDetailView)
@@ -395,8 +415,13 @@ class MainActivity : Activity() {
             textSize = SettingsLayoutSpec.CARD_TITLE_SP
             gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(FloatingUiSpec.COL_INDIGO)
-            background = roundedBackground(0xFFFFFFFF.toInt(), dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f))
+            setTextColor(FloatingUiSpec.COL_INDIGO_DEEP)
+            // v1.33: 흰색→연한 블루 그라데이션 알약 + 누름 효과 + 그림자
+            background = gradientRippleBackground(
+                0xFFFFFFFF.toInt(), 0xFFEAF1FF.toInt(),
+                dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f), 0x335B4BFF
+            )
+            elevation = dp(SettingsLayoutSpec.BUTTON_ELEVATION_DP + 1f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat())
@@ -420,11 +445,11 @@ class MainActivity : Activity() {
         parent.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(2f), dpInt(3f), 0, 0)
+            setPadding(dpInt(2f), dpInt(4f), 0, 0)
             addView(TextView(context).apply {
                 text = label
                 textSize = SettingsLayoutSpec.CAPTION_SP
-                setTextColor(0xB3FFFFFF.toInt())
+                setTextColor(0xB8FFFFFF.toInt())
             }, LinearLayout.LayoutParams(dpInt(64f), ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(value, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
@@ -432,7 +457,12 @@ class MainActivity : Activity() {
     }
 
     /** 흰 카드 하나를 페이지에 추가하고, 내용을 넣을 컨테이너를 돌려줍니다. */
-    private fun addCard(page: LinearLayout, title: String, subtitle: String?): LinearLayout {
+    private fun addCard(
+        page: LinearLayout,
+        title: String,
+        subtitle: String?,
+        accent: Pair<Int, Int> = SettingsPalette.LANGUAGE
+    ): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBackground(
@@ -441,7 +471,7 @@ class MainActivity : Activity() {
                 SettingsLayoutSpec.CARD_STROKE,
                 dp(1f)
             )
-            elevation = dp(2f)
+            elevation = dp(SettingsLayoutSpec.CARD_ELEVATION_DP)
             setPadding(
                 dpInt(SettingsLayoutSpec.CARD_PAD_X_DP.toFloat()),
                 dpInt(SettingsLayoutSpec.CARD_PAD_Y_DP.toFloat()),
@@ -453,18 +483,30 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dpInt(SettingsLayoutSpec.CARD_GAP_DP.toFloat()) }
         }
-        card.addView(TextView(this).apply {
-            text = title
-            textSize = SettingsLayoutSpec.CARD_TITLE_SP
-            setTextColor(SettingsLayoutSpec.TITLE)
-            setTypeface(typeface, Typeface.BOLD)
+        // v1.33: 제목 앞 그라데이션 강조 막대로 섹션을 한눈에 구분
+        card.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(View(context).apply {
+                background = gradientDrawable(accent.first, accent.second, dp(3f))
+            }, LinearLayout.LayoutParams(
+                dpInt(SettingsLayoutSpec.ACCENT_BAR_WIDTH_DP.toFloat()),
+                dpInt(SettingsLayoutSpec.ACCENT_BAR_HEIGHT_DP.toFloat())
+            ).apply { marginEnd = dpInt(9f) })
+            addView(TextView(context).apply {
+                text = title
+                textSize = SettingsLayoutSpec.CARD_TITLE_SP
+                setTextColor(SettingsLayoutSpec.TITLE)
+                setTypeface(typeface, Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
         if (subtitle != null) {
             card.addView(TextView(this).apply {
                 text = subtitle
                 textSize = SettingsLayoutSpec.CAPTION_SP
                 setTextColor(SettingsLayoutSpec.SUBTITLE)
-                setPadding(0, dpInt(3f), 0, dpInt(4f))
+                setLineSpacing(dp(1.5f), 1f)
+                setPadding(0, dpInt(4f), 0, dpInt(4f))
             })
         }
         page.addView(card)
@@ -491,13 +533,30 @@ class MainActivity : Activity() {
         setTextColor(SettingsLayoutSpec.TITLE)
         setHintTextColor(SettingsLayoutSpec.SUBTITLE)
         setSingleLine(true)
-        background = roundedBackground(0xFFF6F8FC.toInt(), dp(12f), SettingsLayoutSpec.CARD_STROKE, dp(1f))
-        setPadding(dpInt(12f), dpInt(10f), dpInt(12f), dpInt(10f))
+        // v1.33: 포커스가 오면 테두리가 브랜드 색으로 바뀌어 어느 칸을 쓰는지 분명해집니다.
+        background = fieldBackground(focused = false)
+        setPadding(dpInt(12f), dpInt(11f), dpInt(12f), dpInt(11f))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dpInt(6f) }
+        setOnFocusChangeListener { view, hasFocus ->
+            view.background = fieldBackground(hasFocus)
+        }
     }
+
+    private fun fieldBackground(focused: Boolean): GradientDrawable = roundedBackground(
+        if (focused) SettingsLayoutSpec.FIELD_BG_FOCUS else SettingsLayoutSpec.FIELD_BG,
+        dp(12f),
+        if (focused) SettingsLayoutSpec.ACCENT else SettingsLayoutSpec.CARD_STROKE,
+        dp(if (focused) 1.6f else 1f)
+    )
+
+    /** v1.33: 메인 화면 전체 배경의 아주 옅은 세로 그라데이션. */
+    private fun screenGradient(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(0xFFF7F9FE.toInt(), 0xFFEDF2FB.toInt())
+    ).apply { gradientType = GradientDrawable.LINEAR_GRADIENT }
 
     /** 카드 안의 두 버튼 한 줄(왼쪽=주요, 오른쪽=보조). */
     private fun actionRow(
@@ -507,18 +566,19 @@ class MainActivity : Activity() {
         secondaryLabel: String
     ): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        setPadding(0, dpInt(10f), 0, 0)
+        setPadding(0, dpInt(12f), 0, 0)
         addView(TextView(context).apply {
             text = primaryLabel
             textSize = SettingsLayoutSpec.CARD_BODY_SP
             gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(0xFFFFFFFF.toInt())
-            background = gradientDrawable(
-                FloatingUiSpec.COL_INDIGO,
-                FloatingUiSpec.COL_SKY,
-                dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f)
+            // v1.33: 인디고→스카이 그라데이션 알약 + 누름 잔물결 + 살짝 그림자
+            background = gradientRippleBackground(
+                FloatingUiSpec.COL_INDIGO_DEEP, FloatingUiSpec.COL_BLUE_DEEP,
+                dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f), 0x40FFFFFF
             )
+            elevation = dp(SettingsLayoutSpec.BUTTON_ELEVATION_DP)
             isClickable = true
             setOnClickListener { primary() }
         }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f))
@@ -526,10 +586,12 @@ class MainActivity : Activity() {
             text = secondaryLabel
             textSize = SettingsLayoutSpec.CARD_BODY_SP
             gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(SettingsLayoutSpec.ACCENT)
-            background = roundedBackground(
-                0xFFF1F5FF.toInt(),
+            background = rippleBackground(
+                SettingsLayoutSpec.FIELD_BG,
                 dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f),
+                0x332E6BE6,
                 0xFFCBD9F7.toInt(),
                 dp(1f)
             )
@@ -552,7 +614,7 @@ class MainActivity : Activity() {
             serviceRunning = CaptureService.isRunning
         )
         heroCaptureView.text = banner.captureLabel
-        heroDotView.background = roundedBackground(banner.accent, dp(20f))
+        heroDotView.background = statusDotDrawable(banner.accent, dpInt(11f), 0x80FFFFFF.toInt(), dp(1.5f))
         heroEngineView.text = banner.engineLabel
         heroLangView.text = banner.languageLabel
         heroCacheView.text = SettingsStatus.cacheLabel(TranslationClient.cacheSize())
@@ -561,6 +623,13 @@ class MainActivity : Activity() {
         if (::accessibilityStatusView.isInitialized) {
             accessibilityStatusView.text =
                 "상태: ${OverlayRenderPolicy.accessibilityStatusLabel(TranslationAccessibilityService.isRunning())}"
+            accessibilityStatusView.setTextColor(
+                if (TranslationAccessibilityService.isRunning()) {
+                    SettingsLayoutSpec.OK
+                } else {
+                    SettingsLayoutSpec.WARN
+                }
+            )
         }
     }
 
@@ -616,24 +685,50 @@ class MainActivity : Activity() {
 
     private fun <T> buildSpinner(items: List<T>, label: (T) -> String, selection: Int): Spinner =
         Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_item,
-                items.map(label)
-            ).apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
+            adapter = SpinnerTextAdapter(items.map(label))
             setSelection(selection.coerceIn(0, (items.size - 1).coerceAtLeast(0)))
             // 배경·테두리는 [spinnerBox] 가 그립니다(드롭다운 표시 ▾ 포함).
             background = null
             setPadding(dpInt(10f), dpInt(8f), dpInt(10f), dpInt(8f))
         }
 
+    /**
+     * v1.33: Spinner 선택 칸의 긴 엔진 이름이 잘려 보이지 않게 말줄임(…)을 적용하고,
+     * 펼친 목록은 눌러 고르기 편하게 여백·글자색을 맞춥니다.
+     */
+    private inner class SpinnerTextAdapter(values: List<String>) :
+        ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, values) {
+        init {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val view = super.getView(position, convertView, parent)
+            (view as? TextView)?.let { text ->
+                text.setTextColor(SettingsLayoutSpec.TITLE)
+                text.textSize = SettingsLayoutSpec.CARD_BODY_SP
+                text.setSingleLine(true)
+                text.ellipsize = TextUtils.TruncateAt.END
+            }
+            return view
+        }
+
+        override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val view = super.getDropDownView(position, convertView, parent)
+            (view as? TextView)?.let { text ->
+                text.setTextColor(SettingsLayoutSpec.TITLE)
+                text.textSize = SettingsLayoutSpec.CARD_BODY_SP
+                text.setPadding(dpInt(14f), dpInt(11f), dpInt(14f), dpInt(11f))
+            }
+            return view
+        }
+    }
+
     /** 스피너를 둥근 상자에 넣고 오른쪽에 ▾ 를 붙여, 눌러서 고르는 칸임을 보이게 합니다. */
     private fun spinnerBox(spinner: Spinner): View {
         val box = FrameLayout(this).apply {
             background = roundedBackground(
-                0xFFF6F8FC.toInt(),
+                SettingsLayoutSpec.FIELD_BG,
                 dp(12f),
                 SettingsLayoutSpec.CARD_STROKE,
                 dp(1f)
@@ -769,7 +864,9 @@ class MainActivity : Activity() {
             !hasActiveSession() && ::resultView.isInitialized
         ) {
             permissionStage = 2
-            handler.postDelayed({ requestCapture() }, 400)
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) requestCapture()
+            }, 400)
         }
     }
 
@@ -829,6 +926,12 @@ class MainActivity : Activity() {
         moveTaskToBack(true)
     }
 
+    override fun onDestroy() {
+        // v1.33: 지연 권한 확인·상태 갱신 콜백이 끝난 Activity 를 붙잡지 않게 정리합니다.
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     companion object {
         const val REQUEST_CAPTURE = 1001
         const val EXTRA_REQUEST_CAPTURE = "com.dsa.test02.EXTRA_REQUEST_CAPTURE"
@@ -845,6 +948,7 @@ class MainActivity : Activity() {
             val translated = TranslationClient.translate(sample, config)
             val elapsed = System.currentTimeMillis() - started
             handler.post {
+                if (isFinishing || isDestroyed || !::testView.isInitialized) return@post
                 val name = TranslationEngines.displayName(config.engine)
                 testView.text = if (translated == null) {
                     "번역 실패 · $name (${elapsed}ms). 설정을 확인해 주세요."
@@ -872,6 +976,7 @@ class MainActivity : Activity() {
         Thread({
             val ok = MlKitLocalTranslator.downloadLanguages(codes, timeoutMs = 45_000L)
             handler.post {
+                if (isFinishing || isDestroyed || !::modelView.isInitialized) return@post
                 modelView.text = if (ok) {
                     "로컬 번역 모델 준비 완료 (${codes.joinToString { LanguageCatalog.displayName(it) }})"
                 } else {

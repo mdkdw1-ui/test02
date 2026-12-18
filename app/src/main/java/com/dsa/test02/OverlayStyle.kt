@@ -16,6 +16,13 @@ object BlockOverlayStyle {
     /** 카드 배경: 다크 네이비(#11 18 27), 알파 0xF7(97%) — v1.26에서 한 단계 더 덮습니다. */
     val BACKGROUND: Int = 0xF7111827.toInt()
 
+    /**
+     * v1.33: 다크 카드 세로 그라데이션(위: 살짝 푸른 네이비 → 아래: 더 깊은 네이비).
+     * 두 색 모두 알파 0xF7 로 원문을 완전히 가리고, 글자색 [TEXT] 와 7:1 이상 대비를 유지합니다.
+     */
+    val GRADIENT_TOP: Int = 0xF7182236.toInt()
+    val GRADIENT_BOTTOM: Int = 0xF70D1420.toInt()
+
     /** 얇은 스카이블루 테두리(알파 0x80 = 50%). */
     val BORDER: Int = 0x8060A5FA.toInt()
 
