@@ -23,11 +23,18 @@ object ProjectionHolder {
 data class TranslatedBlock(
     val rect: Rect,
     val original: String,
-    val translated: String
+    val translated: String,
+    /** v1.27: 캡처 비트맵에서 샘플링한 화면 맞춤 스타일(다크 카드 모드·폴백이면 null). */
+    val style: AdaptiveOverlayStyle? = null
 )
 
 /** OCR이 찾은 한 줄. rect는 넘긴 비트맵 기준 좌표입니다. */
-data class RawLine(val text: String, val rect: Rect)
+data class RawLine(
+    val text: String,
+    val rect: Rect,
+    /** v1.27: 이 줄 주변 색에서 계산한 화면 맞춤 스타일. */
+    val style: AdaptiveOverlayStyle? = null
+)
 
 /**
  * 기기 안 OCR(ML Kit)과 번역 요청을 묶은 계층.
@@ -238,7 +245,14 @@ object Translator {
             val out = ArrayList<TranslatedBlock>(lines.size)
             for (index in lines.indices) {
                 val translated = results[index] ?: continue
-                out.add(TranslatedBlock(lines[index].rect, lines[index].text, translated))
+                out.add(
+                    TranslatedBlock(
+                        lines[index].rect,
+                        lines[index].text,
+                        translated,
+                        lines[index].style
+                    )
+                )
             }
             return out
         }

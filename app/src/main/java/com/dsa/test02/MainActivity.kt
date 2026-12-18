@@ -51,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var sourceSpinner: Spinner
     private lateinit var targetSpinner: Spinner
     private lateinit var engineSpinner: Spinner
+    private lateinit var overlayStyleSpinner: Spinner
 
     // 상태 배너(히어로 카드)에서 갱신하는 뷰들
     private lateinit var heroEngineView: TextView
@@ -115,6 +116,35 @@ class MainActivity : Activity() {
         )
         targetSpinner.onItemSelectedListener = persistOnSelect()
         langCard.addView(spinnerBox(targetSpinner))
+
+        // ------------------------------------------------------------ 번역 상자 모양 (v1.27)
+        val overlayCard = addCard(
+            page,
+            OverlayStyleSetting.TITLE,
+            OverlayStyleSetting.SUBTITLE
+        )
+        val overlayNote = TextView(this).apply {
+            text = OverlayStyleSetting.description(config.overlayStyle)
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(6f), 0, 0)
+        }
+        overlayStyleSpinner = buildSpinner(
+            OverlayStyleSetting.options,
+            { OverlayStyleSetting.optionLabel(it) },
+            OverlayStyleSetting.indexOf(config.overlayStyle)
+        )
+        overlayStyleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                persistConfig()
+                refreshStatus()
+                overlayNote.text = OverlayStyleSetting.description(currentOverlayStyle())
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        overlayCard.addView(spinnerBox(overlayStyleSpinner))
+        overlayCard.addView(overlayNote)
 
         // ------------------------------------------------------------ 엔진
         val engineCard = addCard(
@@ -504,10 +534,15 @@ class MainActivity : Activity() {
     private fun currentConfigOrNull(): TranslationConfig? {
         if (!::sourceSpinner.isInitialized || !::targetSpinner.isInitialized ||
             !::engineSpinner.isInitialized || !::endpointView.isInitialized ||
-            !::aiProviderSpinner.isInitialized
+            !::aiProviderSpinner.isInitialized || !::overlayStyleSpinner.isInitialized
         ) return null
         return currentConfig()
     }
+
+    private fun currentOverlayStyle(): String =
+        OverlayStyleSetting.options.getOrElse(overlayStyleSpinner.selectedItemPosition) {
+            OverlayStyleModes.ADAPTIVE
+        }
 
     /** 스피너를 바꾸면 카드 상태와 설정을 바로 반영합니다. */
     private fun persistOnSelect(): AdapterView.OnItemSelectedListener =
@@ -595,7 +630,8 @@ class MainActivity : Activity() {
             },
             aiEndpoint = aiEndpointView.text.toString().trim(),
             aiModel = aiModelView.text.toString().trim(),
-            aiKey = aiKeyView.text.toString().trim()
+            aiKey = aiKeyView.text.toString().trim(),
+            overlayStyle = currentOverlayStyle()
         )
     }
 

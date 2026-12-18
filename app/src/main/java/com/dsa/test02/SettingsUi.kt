@@ -126,6 +126,35 @@ object SettingsStatus {
 }
 
 /**
+ * v1.27: 설정 화면의 "번역 상자 모양" 항목 문구.
+ * 기본값은 원본 배경색에 맞추는 [OverlayStyleModes.ADAPTIVE], 원하면 기존 다크 카드로 바꿉니다.
+ */
+object OverlayStyleSetting {
+    const val TITLE = "번역 상자 모양"
+    const val SUBTITLE = "원문 자리에 번역문을 얹는 방식을 고릅니다."
+    const val ADAPTIVE_LABEL = "화면 맞춤 (원본 배경색)"
+    const val DARK_CARD_LABEL = "다크 카드 (기존)"
+
+    val options: List<String> = OverlayStyleModes.all
+
+    fun optionLabel(mode: String): String = when (OverlayStyleModes.normalize(mode)) {
+        OverlayStyleModes.DARK_CARD -> DARK_CARD_LABEL
+        else -> ADAPTIVE_LABEL
+    }
+
+    fun description(mode: String): String = when (OverlayStyleModes.normalize(mode)) {
+        OverlayStyleModes.DARK_CARD ->
+            "v1.26까지의 다크 네이비 카드·스카이블루 테두리·그림자를 그대로 사용합니다."
+        else ->
+            "블록 주변의 원본 배경색을 샘플링해 원문을 지우고 그 자리에 번역문을 얹습니다. " +
+                "사진·복잡한 배경에서는 반투명 배경과 글자 외곽선으로 가독성을 지킵니다."
+    }
+
+    fun indexOf(mode: String): Int =
+        options.indexOf(OverlayStyleModes.normalize(mode)).coerceAtLeast(0)
+}
+
+/**
  * v1.26 설정 화면의 카드형 레이아웃 값.
  *
  * 화면을 카드로 나누고, 카드마다 제목·설명·내용을 같은 여백으로 배치합니다.

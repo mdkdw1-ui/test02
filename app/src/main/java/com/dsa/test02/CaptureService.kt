@@ -1525,9 +1525,17 @@ class CaptureService : Service() {
         if (blockRequest) {
             mainHandler.post { if (gate.isCurrent(token)) showStatus("인식 중...") }
             Translator.recognizeLines(target, config.sourceLang) { lines, ocrMs ->
+                // v1.27: 화면 맞춤 모드면 비트맵을 버리기 전에 블록별 배경·글자색을 샘플링합니다.
+                val styledLines = if (
+                    OverlayStyleModes.isAdaptive(config.overlayStyle) && lines.isNotEmpty()
+                ) {
+                    AdaptiveOverlayAnalyzer.attachStyles(target, lines)
+                } else {
+                    lines
+                }
                 runCatching { target.recycle() }
                 if (!gate.isCurrent(token)) return@recognizeLines
-                if (lines.isEmpty()) {
+                if (styledLines.isEmpty()) {
                     finishCapture(token)
                     mainHandler.post {
                         if (gate.isCurrent(token)) showResult(TranslateOutcome.blocksMessage(0, 0))
@@ -1535,9 +1543,9 @@ class CaptureService : Service() {
                     return@recognizeLines
                 }
                 val shifted = if (offsetX == 0 && offsetY == 0) {
-                    lines
+                    styledLines
                 } else {
-                    lines.map { line ->
+                    styledLines.map { line ->
                         RawLine(
                             line.text,
                             Rect(
@@ -1545,7 +1553,8 @@ class CaptureService : Service() {
                                 line.rect.top + offsetY,
                                 line.rect.right + offsetX,
                                 line.rect.bottom + offsetY
-                            )
+                            ),
+                            line.style
                         )
                     }
                 }
@@ -1842,7 +1851,11 @@ class CaptureService : Service() {
 
     private fun showBlocks(blocks: List<TranslatedBlock>) {
         val view = blockOverlay ?: createBlockOverlay() ?: return
-        view.setBlocks(blocks, physicalDisplaySize().x)
+        view.setBlocks(
+            blocks,
+            physicalDisplaySize().x,
+            OverlayStyleModes.normalize(ProjectionHolder.config.overlayStyle)
+        )
         lastBlocks = blocks
         rebuildCardTouchLayers(blocks)
         hideStatus()
@@ -2059,8 +2072,12 @@ class CaptureService : Service() {
         private class Item(
             val box: RectF,
             val layout: StaticLayout,
+            val strokeLayout: StaticLayout?,
             val padX: Float,
-            val padY: Float
+            val padY: Float,
+            val backgroundColor: Int,
+            val cornerRadiusPx: Float,
+            val adaptive: Boolean
         )
 
         private val items = ArrayList<Item>()
@@ -2084,79 +2101,184 @@ class CaptureService : Service() {
         private val minPadY = context.dp(BlockOverlayStyle.MIN_PAD_Y_DP)
         private val lineSpacingExtra = context.dp(BlockOverlayStyle.LINE_SPACING_EXTRA_DP)
         private val minBoxWidth = context.dp(BlockOverlayStyle.MIN_BOX_WIDTH_DP)
+        private val eraseMarginPx = context.dp(AdaptiveOverlaySpec.ERASE_MARGIN_DP).toInt()
         private val minFontPx =
             max(BlockTextLayout.MIN_FONT_PX, context.dp(BlockOverlayStyle.MIN_FONT_DP))
         private val shadowRect = RectF()
 
-        fun setBlocks(blocks: List<TranslatedBlock>, screenWidth: Int) {
+        fun setBlocks(
+            blocks: List<TranslatedBlock>,
+            screenWidth: Int,
+            styleMode: String = OverlayStyleModes.ADAPTIVE
+        ) {
             items.clear()
             screenWidthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
             val widthPx = screenWidthPx
+            val adaptiveMode = OverlayStyleModes.isAdaptive(styleMode)
             borderPaint.strokeWidth = edgePx
             for (block in blocks) {
                 val rect = block.rect
                 if (rect.width() <= 0 || rect.height() <= 0) continue
-                val available = (widthPx - rect.left - 4).coerceAtLeast(64)
-                val baseWidth = min(max(rect.width().toFloat(), minBoxWidth), available.toFloat())
-                var plan = BlockTextLayout.plan(
-                    textLength = block.translated.length,
-                    boxWidthPx = baseWidth.toInt(),
-                    boxHeightPx = rect.height(),
-                    maxFontPx = rect.height() * 0.82f,
-                    minFontPx = minFontPx
-                )
-                // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
-                val padX = max(plan.padXPx, minPadX)
-                val padY = max(plan.padYPx, minPadY)
-                val boxWidth = min(
-                    max(baseWidth, plan.boxWidthPx + (padX - plan.padXPx) * 2f),
-                    available.toFloat()
-                )
-                plan = BlockTextLayout.plan(
-                    textLength = block.translated.length,
-                    boxWidthPx = boxWidth.toInt(),
-                    boxHeightPx = rect.height(),
-                    maxFontPx = rect.height() * 0.82f,
-                    minFontPx = minFontPx
-                )
-                val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
-                // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
-                val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = BlockOverlayStyle.TEXT
-                    isSubpixelText = true
-                    isFakeBoldText = true
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    textSize = plan.fontPx
+                if (adaptiveMode) {
+                    addAdaptiveItem(block, widthPx)
+                } else {
+                    addCardItem(block, widthPx)
                 }
-                val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
-                val layout = StaticLayout.Builder
-                    .obtain(block.translated, 0, block.translated.length, paint, textWidth)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(lineSpacingExtra, BlockOverlayStyle.LINE_SPACING_MULT)
-                    .setIncludePad(false)
-                    .setMaxLines(maxLines)
-                    .setEllipsize(TextUtils.TruncateAt.END)
-                    .build()
-                val boxHeight = max(
-                    rect.height().toFloat(),
-                    min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
-                )
-                items.add(
-                    Item(
-                        box = RectF(
-                            rect.left.toFloat(),
-                            rect.top.toFloat(),
-                            rect.left + boxWidth,
-                            rect.top + boxHeight
-                        ),
-                        layout = layout,
-                        padX = padX,
-                        padY = padY
-                    )
-                )
             }
             invalidate()
         }
+
+        /** v1.26까지의 다크 네이비 카드(둥근 모서리 12dp·스카이블루 테두리·그림자). */
+        private fun addCardItem(block: TranslatedBlock, widthPx: Int) {
+            val rect = block.rect
+            val available = (widthPx - rect.left - 4).coerceAtLeast(64)
+            val baseWidth = min(max(rect.width().toFloat(), minBoxWidth), available.toFloat())
+            var plan = BlockTextLayout.plan(
+                textLength = block.translated.length,
+                boxWidthPx = baseWidth.toInt(),
+                boxHeightPx = rect.height(),
+                maxFontPx = rect.height() * 0.82f,
+                minFontPx = minFontPx
+            )
+            // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
+            val padX = max(plan.padXPx, minPadX)
+            val padY = max(plan.padYPx, minPadY)
+            val boxWidth = min(
+                max(baseWidth, plan.boxWidthPx + (padX - plan.padXPx) * 2f),
+                available.toFloat()
+            )
+            plan = BlockTextLayout.plan(
+                textLength = block.translated.length,
+                boxWidthPx = boxWidth.toInt(),
+                boxHeightPx = rect.height(),
+                maxFontPx = rect.height() * 0.82f,
+                minFontPx = minFontPx
+            )
+            val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
+            // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = BlockOverlayStyle.TEXT
+                isSubpixelText = true
+                isFakeBoldText = true
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                textSize = plan.fontPx
+            }
+            val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
+            val layout = buildLayout(block.translated, paint, textWidth, maxLines)
+            val boxHeight = max(
+                rect.height().toFloat(),
+                min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
+            )
+            items.add(
+                Item(
+                    box = RectF(
+                        rect.left.toFloat(),
+                        rect.top.toFloat(),
+                        rect.left + boxWidth,
+                        rect.top + boxHeight
+                    ),
+                    layout = layout,
+                    strokeLayout = null,
+                    padX = padX,
+                    padY = padY,
+                    backgroundColor = BlockOverlayStyle.BACKGROUND,
+                    cornerRadiusPx = cornerPx,
+                    adaptive = false
+                )
+            )
+        }
+
+        /**
+         * v1.27: 원본 화면 맞춤 상자.
+         * - 단순 배경: 원문 상자에 불투명 배경색을 깔아 원문을 지우고, 모서리 2dp·여백 최소.
+         * - 복잡한 배경: 대표 배경색을 약 85% 알파로 깔고 글자에 흑/백 외곽선.
+         * - 최소 폭(60dp)을 강제하지 않고, 세로 성장도 1.45배로 제한해 이웃 UI를 덜 가립니다.
+         */
+        private fun addAdaptiveItem(block: TranslatedBlock, widthPx: Int) {
+            val style = block.style ?: AdaptiveOverlayPolicy.fallback()
+            val rect = block.rect
+            val left = max(0, rect.left - eraseMarginPx)
+            val top = max(0, rect.top - eraseMarginPx)
+            val right = min(widthPx, rect.right + eraseMarginPx)
+            val bottom = max(top + 1, rect.bottom + eraseMarginPx)
+            if (right <= left || bottom <= top) return
+            val rectWidth = right - left
+            val rectHeight = bottom - top
+            val padX = context.dp(style.padXDp)
+            val padY = context.dp(style.padYDp)
+            val plan = BlockTextLayout.plan(
+                textLength = block.translated.length,
+                boxWidthPx = rectWidth,
+                boxHeightPx = rectHeight,
+                maxFontPx = rectHeight * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO,
+                minFontPx = minFontPx,
+                padXOverride = padX,
+                padYOverride = padY,
+                maxBoxGrowth = AdaptiveOverlaySpec.MAX_BOX_GROWTH
+            )
+            val textWidth = (rectWidth - padX * 2f).toInt().coerceAtLeast(16)
+            val boxWidth = min(
+                max(rectWidth.toFloat(), textWidth + padX * 2f),
+                (widthPx - left).coerceAtLeast(1).toFloat()
+            )
+            val maxLines = max(1, (plan.boxHeightPx / plan.lineHeightPx).toInt())
+            val fillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.textColor
+                isSubpixelText = true
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                textSize = plan.fontPx
+            }
+            val layout = buildLayout(block.translated, fillPaint, textWidth, maxLines)
+            val strokeLayout = if (style.busy && style.strokeWidthDp > 0f) {
+                val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = style.strokeColor
+                    this.style = Paint.Style.STROKE
+                    strokeWidth = context.dp(style.strokeWidthDp)
+                    strokeJoin = Paint.Join.ROUND
+                    isSubpixelText = true
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    textSize = plan.fontPx
+                }
+                buildLayout(block.translated, strokePaint, textWidth, maxLines)
+            } else {
+                null
+            }
+            val boxHeight = max(
+                rectHeight.toFloat(),
+                min(plan.boxHeightPx.toFloat(), layout.height + padY * 2f)
+            )
+            items.add(
+                Item(
+                    box = RectF(
+                        left.toFloat(),
+                        top.toFloat(),
+                        left + boxWidth,
+                        top + boxHeight
+                    ),
+                    layout = layout,
+                    strokeLayout = strokeLayout,
+                    padX = padX,
+                    padY = padY,
+                    backgroundColor = style.backgroundColor,
+                    cornerRadiusPx = context.dp(style.cornerDp),
+                    adaptive = true
+                )
+            )
+        }
+
+        private fun buildLayout(
+            text: String,
+            paint: TextPaint,
+            textWidth: Int,
+            maxLines: Int
+        ): StaticLayout = StaticLayout.Builder
+            .obtain(text, 0, text.length, paint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(lineSpacingExtra, BlockOverlayStyle.LINE_SPACING_MULT)
+            .setIncludePad(false)
+            .setMaxLines(maxLines)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
 
         /** 그려진 번역 상자들의 화면 좌표 사각형(화면 변화 감시에서 가릴 칸을 계산할 때 씁니다). */
         fun screenRects(): List<MotionRect> = items.map { item ->
@@ -2177,11 +2299,21 @@ class CaptureService : Service() {
             canvas.save()
             canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
             for (item in items) {
-                drawSoftShadow(canvas, item.box)
-                canvas.drawRoundRect(item.box, cornerPx, cornerPx, boxPaint)
-                canvas.drawRoundRect(item.box, cornerPx, cornerPx, borderPaint)
+                if (item.adaptive) {
+                    // v1.27: 테두리·그림자 없이 원본 배경색으로 깔끔하게 덮습니다.
+                    boxPaint.color = item.backgroundColor
+                    canvas.drawRoundRect(
+                        item.box, item.cornerRadiusPx, item.cornerRadiusPx, boxPaint
+                    )
+                } else {
+                    drawSoftShadow(canvas, item.box)
+                    boxPaint.color = BlockOverlayStyle.BACKGROUND
+                    canvas.drawRoundRect(item.box, cornerPx, cornerPx, boxPaint)
+                    canvas.drawRoundRect(item.box, cornerPx, cornerPx, borderPaint)
+                }
                 canvas.save()
                 canvas.translate(item.box.left + item.padX, item.box.top + item.padY)
+                item.strokeLayout?.draw(canvas)
                 item.layout.draw(canvas)
                 canvas.restore()
             }

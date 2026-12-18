@@ -1,0 +1,477 @@
+package com.dsa.test02
+
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * v1.27: 원문 위치 번역 상자 모양 설정.
+ *
+ * - [ADAPTIVE] (기본): 원문 블록 주변의 배경색·글자색을 샘플링해, 원문을 그 배경색으로 지우고
+ *   그 자리에 번역문을 얹습니다. 카드가 둥둥 떠 보이지 않고 원래 화면의 일부처럼 보입니다.
+ * - [DARK_CARD]: v1.26까지의 다크 네이비 카드(스카이블루 테두리·그림자)를 그대로 씁니다.
+ */
+object OverlayStyleModes {
+    const val ADAPTIVE = "adaptive"
+    const val DARK_CARD = "dark_card"
+
+    val all: List<String> = listOf(ADAPTIVE, DARK_CARD)
+
+    fun normalize(value: String?): String {
+        val v = value?.trim()?.lowercase() ?: return ADAPTIVE
+        return if (v in all) v else ADAPTIVE
+    }
+
+    fun isAdaptive(value: String?): Boolean = normalize(value) == ADAPTIVE
+}
+
+/**
+ * 화면 맞춤(Adaptive) 오버레이의 모양 값.
+ *
+ * 참고: ciddwd/overlay-translator 의 `AdaptiveOverlayStyle` + `ERASE_SOURCE` 방식.
+ * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V127LogicTest])로 검증합니다.
+ */
+object AdaptiveOverlaySpec {
+    /** 단순 배경: 원문을 완전히 덮어 지우는 불투명 배경. */
+    const val SIMPLE_BACKGROUND_ALPHA = 0xFF
+
+    /** 복잡한 배경(사진·그라데이션): 대표 배경색을 약 85% 알파로 깔아 원문을 은근히 가립니다(82~88%). */
+    const val BUSY_BACKGROUND_ALPHA = 0xD9
+
+    /** 단순 배경 모서리 둥글기(dp): 0~3dp만 살짝 둥글게. */
+    const val SIMPLE_CORNER_DP = 2f
+
+    /** 복잡한 배경 모서리 둥글기(dp). */
+    const val BUSY_CORNER_DP = 4f
+
+    /** 단순 배경 여백(dp): 원문 상자에 딱 맞게 최소화. */
+    const val SIMPLE_PAD_X_DP = 2f
+    const val SIMPLE_PAD_Y_DP = 1f
+
+    /** 복잡한 배경 여백(dp). */
+    const val BUSY_PAD_X_DP = 4f
+    const val BUSY_PAD_Y_DP = 2f
+
+    /** 복잡한 배경에서 글자 둘레에 그리는 외곽선 두께(dp). */
+    const val BUSY_STROKE_WIDTH_DP = 1.5f
+
+    /** 글자·배경 명암비 하한(WCAG 일반 글자 권장치). */
+    const val MIN_CONTRAST = 4.5
+
+    /** 대비 보정용 어두운 글자색. */
+    val DARK_TEXT: Int = 0xFF111827.toInt()
+
+    /** 대비 보정용 밝은 글자색. */
+    val LIGHT_TEXT: Int = 0xFFFFFFFF.toInt()
+
+    /** 외곽선 흑/백. */
+    val DARK_STROKE: Int = 0xFF000000.toInt()
+    val LIGHT_STROKE: Int = 0xFFFFFFFF.toInt()
+
+    /** 배경 중간 휘도(0.183~0.217)에서 #111827·흰색 모두 4.5에 못 미칠 때만 쓰는 순흑 보정. */
+    val DEEP_DARK_TEXT: Int = 0xFF000000.toInt()
+
+    /** 원문 자국(안티앨리어싱)까지 덮도록 상자를 바깥으로 살짝 넓히는 값(dp). */
+    const val ERASE_MARGIN_DP = 1f
+
+    /** 원문 줄 높이 대비 번역 글자 최대 크기 비율. */
+    const val MAX_FONT_HEIGHT_RATIO = 0.86f
+
+    /** 번역문이 길 때 원문 상자 높이를 늘릴 수 있는 최대 배수(이웃 UI 가리지 않게 1.9 → 1.45). */
+    const val MAX_BOX_GROWTH = 1.45f
+
+    /** 화면 맞춤 모드에서는 작은 글자에 최소 폭을 강제하지 않습니다(기존 60dp → 0dp). */
+    const val MIN_BOX_WIDTH_DP = 0f
+
+    /** 배경 샘플링 링: 블록 바운딩 박스 바깥 2~4px. */
+    const val RING_INNER_PX = 2
+    const val RING_OUTER_PX = 4
+
+    /** 한 블록에서 가로·세로로 뽑는 샘플 격자 최대 칸 수. */
+    const val MAX_SAMPLE_GRID = 16
+
+    /** 배경 판정에 필요한 최소 색 표본 수. */
+    const val MIN_SAMPLE_COUNT = 3
+
+    /** 단순 배경 판정 임계값: 한 색 버킷이 차지하는 비율. */
+    const val SIMPLE_MIN_DOMINANCE = 0.55f
+
+    /** 단순 배경 판정: 색의 상대 휘도 표준편차 상한. */
+    const val SIMPLE_MAX_LUMA_STDDEV = 0.10f
+
+    /** 단순 배경 판정: 대표색과의 평균 채널 편차 상한(0~1). */
+    const val SIMPLE_MAX_CHANNEL_DEVIATION = 0.10f
+
+    /** 단순 배경 판정: 종합 신뢰도 하한. */
+    const val SIMPLE_MIN_CONFIDENCE = 0.50f
+
+    /** 글자색 추정 시 배경과 가장 먼 상위 표본 비율. */
+    const val TEXT_ESTIMATE_TOP_FRACTION = 0.125f
+}
+
+/** 한 블록 주변에서 뽑은 색 표본. */
+data class AdaptiveSample(
+    val edgeColors: IntArray,
+    val innerColors: IntArray,
+    val boxWidthPx: Int,
+    val boxHeightPx: Int
+)
+
+/** 블록 하나에 적용할 화면 맞춤 스타일. */
+data class AdaptiveOverlayStyle(
+    /** 배경색(알파 포함: 단순 배경 0xFF, 복잡한 배경 약 0xD9). */
+    val backgroundColor: Int,
+    /** 번역 글자색. */
+    val textColor: Int,
+    /** 복잡한 배경 글자 외곽선색(단순 배경은 0). */
+    val strokeColor: Int,
+    /** 글자 외곽선 두께(dp). 단순 배경은 0. */
+    val strokeWidthDp: Float,
+    /** 상자 모서리 둥글기(dp). */
+    val cornerDp: Float,
+    /** 글자 좌우 여백(dp). */
+    val padXDp: Float,
+    /** 글자 위아래 여백(dp). */
+    val padYDp: Float,
+    /** 상자 최소 폭(dp). 화면 맞춤은 0(강제하지 않음). */
+    val minBoxWidthDp: Float,
+    /** 복잡한 배경(사진·그라데이션)으로 판정되어 반투명 배경+외곽선을 쓰는지. */
+    val busy: Boolean,
+    /** 배경 판정 신뢰도(0~1). */
+    val confidence: Float,
+    /** 비트맵에서 실제 샘플링했는지(아니면 안전 폴백). */
+    val sampled: Boolean
+)
+
+/** 주변 색 표본에서 계산한 대표 배경 통계. */
+data class BackgroundEstimate(
+    /** 대표 배경색(불투명 RGB). */
+    val rgb: Int,
+    /** 가장 많은 색 버킷의 비율(0~1). */
+    val dominance: Float,
+    /** 상대 휘도 표준편차. */
+    val lumaStdDev: Float,
+    /** 대표색과의 평균 채널 편차(0~1). */
+    val channelDeviation: Float,
+    /** 종합 신뢰도(0~1). */
+    val confidence: Float
+)
+
+/** 샘플 좌표 한 점(비트맵 픽셀). */
+data class SamplePoint(val x: Int, val y: Int)
+
+/**
+ * 비트맵에서 뽑을 샘플 좌표를 만드는 순수 계산.
+ * 바깥 링(2~4px)과 블록 내부 격자로 나눕니다.
+ */
+object AdaptiveSampleGrid {
+    /** 블록 바깥 [AdaptiveOverlaySpec.RING_INNER_PX]~[AdaptiveOverlaySpec.RING_OUTER_PX]px 링의 표본 좌표. */
+    fun ringPoints(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        innerPx: Int = AdaptiveOverlaySpec.RING_INNER_PX,
+        outerPx: Int = AdaptiveOverlaySpec.RING_OUTER_PX,
+        maxGrid: Int = AdaptiveOverlaySpec.MAX_SAMPLE_GRID
+    ): List<SamplePoint> {
+        val out = ArrayList<SamplePoint>()
+        val outerL = left - outerPx
+        val outerT = top - outerPx
+        val outerR = right + outerPx
+        val outerB = bottom + outerPx
+        val outerW = outerR - outerL
+        val outerH = outerB - outerT
+        if (outerW <= 0 || outerH <= 0) return out
+        val cutL = left - innerPx
+        val cutT = top - innerPx
+        val cutR = right + innerPx
+        val cutB = bottom + innerPx
+        val gridW = minOf(outerW, maxGrid.coerceAtLeast(1))
+        val gridH = minOf(outerH, maxGrid.coerceAtLeast(1))
+        for (gy in 0 until gridH) {
+            val y = outerT + ((gy + 0.5f) * outerH / gridH).toInt().coerceIn(0, outerH - 1)
+            for (gx in 0 until gridW) {
+                val x = outerL + ((gx + 0.5f) * outerW / gridW).toInt().coerceIn(0, outerW - 1)
+                val inCut = x >= cutL && x < cutR && y >= cutT && y < cutB
+                if (!inCut) out.add(SamplePoint(x, y))
+            }
+        }
+        return out
+    }
+
+    /** 블록 내부 격자 표본 좌표(배경 다수색과 글자색 추정용). */
+    fun innerPoints(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        maxGrid: Int = AdaptiveOverlaySpec.MAX_SAMPLE_GRID
+    ): List<SamplePoint> {
+        val out = ArrayList<SamplePoint>()
+        val width = right - left
+        val height = bottom - top
+        if (width <= 0 || height <= 0) return out
+        val gridW = minOf(width, maxGrid.coerceAtLeast(1))
+        val gridH = minOf(height, maxGrid.coerceAtLeast(1))
+        for (gy in 0 until gridH) {
+            val y = top + ((gy + 0.5f) * height / gridH).toInt().coerceIn(0, height - 1)
+            for (gx in 0 until gridW) {
+                val x = left + ((gx + 0.5f) * width / gridW).toInt().coerceIn(0, width - 1)
+                out.add(SamplePoint(x, y))
+            }
+        }
+        return out
+    }
+}
+
+/**
+ * 색 표본으로 배경·글자색을 판정하는 순수 정책.
+ *
+ * - 대표 배경색: 4비트×3채널 버킷(4096개) 중 가장 많은 버킷의 평균 RGB.
+ * - 분산: 상대 휘도 표준편차와 대표색과의 평균 채널 편차.
+ * - 단순 배경(단색·단순 UI)이면 불투명 배경으로 원문을 덮고(ERASE_SOURCE), 모서리 0~3dp,
+ *   여백 최소, 테두리·그림자 없음.
+ * - 복잡한 배경(사진·그라데이션)이면 대표 배경색을 약 85% 알파로 깔고 글자에 흑/백 외곽선.
+ * - 글자색: 블록 내부에서 배경과 가장 먼 상위 표본의 평균으로 추정하되,
+ *   [BlockOverlayStyle.contrastRatio] 기준 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상이 되게 보정.
+ */
+object AdaptiveOverlayPolicy {
+
+    /** 샘플에서 블록 스타일을 정합니다. */
+    fun resolve(sample: AdaptiveSample): AdaptiveOverlayStyle {
+        if (sample.boxWidthPx <= 0 || sample.boxHeightPx <= 0) return fallback()
+        val edge = sample.edgeColors.filterOpaque()
+        val inner = sample.innerColors.filterOpaque()
+        val pool = if (edge.size >= AdaptiveOverlaySpec.MIN_SAMPLE_COUNT) edge else inner
+        if (pool.size < AdaptiveOverlaySpec.MIN_SAMPLE_COUNT) return fallback()
+
+        val estimate = estimateBackground(pool)
+        val backgroundRgb = estimate.rgb
+        val simple = estimate.dominance >= AdaptiveOverlaySpec.SIMPLE_MIN_DOMINANCE &&
+            estimate.lumaStdDev <= AdaptiveOverlaySpec.SIMPLE_MAX_LUMA_STDDEV &&
+            estimate.channelDeviation <= AdaptiveOverlaySpec.SIMPLE_MAX_CHANNEL_DEVIATION &&
+            estimate.confidence >= AdaptiveOverlaySpec.SIMPLE_MIN_CONFIDENCE
+
+        if (simple) {
+            val estimatedText = estimateTextColor(inner, backgroundRgb)
+            val text = ensureContrast(estimatedText, backgroundRgb)
+            return AdaptiveOverlayStyle(
+                backgroundColor = opaque(backgroundRgb),
+                textColor = opaque(text),
+                strokeColor = 0,
+                strokeWidthDp = 0f,
+                cornerDp = AdaptiveOverlaySpec.SIMPLE_CORNER_DP,
+                padXDp = AdaptiveOverlaySpec.SIMPLE_PAD_X_DP,
+                padYDp = AdaptiveOverlaySpec.SIMPLE_PAD_Y_DP,
+                minBoxWidthDp = AdaptiveOverlaySpec.MIN_BOX_WIDTH_DP,
+                busy = false,
+                confidence = estimate.confidence,
+                sampled = true
+            )
+        }
+
+        val text = ensureContrast(readableTextColor(backgroundRgb), backgroundRgb)
+        val stroke = if (text == AdaptiveOverlaySpec.LIGHT_TEXT) {
+            AdaptiveOverlaySpec.DARK_STROKE
+        } else {
+            AdaptiveOverlaySpec.LIGHT_STROKE
+        }
+        return AdaptiveOverlayStyle(
+            backgroundColor = (AdaptiveOverlaySpec.BUSY_BACKGROUND_ALPHA shl 24) or
+                (backgroundRgb and 0x00FFFFFF),
+            textColor = opaque(text),
+            strokeColor = stroke,
+            strokeWidthDp = AdaptiveOverlaySpec.BUSY_STROKE_WIDTH_DP,
+            cornerDp = AdaptiveOverlaySpec.BUSY_CORNER_DP,
+            padXDp = AdaptiveOverlaySpec.BUSY_PAD_X_DP,
+            padYDp = AdaptiveOverlaySpec.BUSY_PAD_Y_DP,
+            minBoxWidthDp = AdaptiveOverlaySpec.MIN_BOX_WIDTH_DP,
+            busy = true,
+            confidence = estimate.confidence,
+            sampled = true
+        )
+    }
+
+    /** 주변 색 표본에서 대표 배경색과 분산 통계를 계산합니다. */
+    fun estimateBackground(colors: IntArray): BackgroundEstimate {
+        val pool = colors.filterOpaque()
+        if (pool.isEmpty()) return BackgroundEstimate(0, 0f, 1f, 1f, 0f)
+        val counts = IntArray(4096)
+        var bestBucket = 0
+        var bestCount = 0
+        for (color in pool) {
+            val bucket = quantizedBucket(color)
+            val count = ++counts[bucket]
+            if (count > bestCount) {
+                bestCount = count
+                bestBucket = bucket
+            }
+        }
+        var redSum = 0L
+        var greenSum = 0L
+        var blueSum = 0L
+        var dominantCount = 0
+        for (color in pool) {
+            if (quantizedBucket(color) == bestBucket) {
+                redSum += redOf(color)
+                greenSum += greenOf(color)
+                blueSum += blueOf(color)
+                dominantCount++
+            }
+        }
+        val count = dominantCount.coerceAtLeast(1)
+        val bgR = (redSum / count).toInt()
+        val bgG = (greenSum / count).toInt()
+        val bgB = (blueSum / count).toInt()
+        val rgb = argb(0xFF, bgR, bgG, bgB)
+
+        var lumaSum = 0.0
+        for (color in pool) lumaSum += BlockOverlayStyle.relativeLuminance(color)
+        val lumaMean = lumaSum / pool.size
+        var lumaVariance = 0.0
+        var deviationSum = 0.0
+        for (color in pool) {
+            val delta = BlockOverlayStyle.relativeLuminance(color) - lumaMean
+            lumaVariance += delta * delta
+            deviationSum += (
+                abs(redOf(color) - bgR) + abs(greenOf(color) - bgG) + abs(blueOf(color) - bgB)
+                ) / (3.0 * 255.0)
+        }
+        val lumaStdDev = sqrt(lumaVariance / pool.size).toFloat()
+        val channelDeviation = (deviationSum / pool.size).toFloat()
+        val dominance = bestCount.toFloat() / pool.size
+        val confidence = (
+            dominance * 0.65f +
+                (1f - (lumaStdDev / 0.35f).coerceIn(0f, 1f)) * 0.35f
+            ).coerceIn(0f, 1f)
+        return BackgroundEstimate(
+            rgb = rgb,
+            dominance = dominance,
+            lumaStdDev = lumaStdDev,
+            channelDeviation = channelDeviation,
+            confidence = confidence
+        )
+    }
+
+    /**
+     * 블록 내부 색 중 배경과 가장 먼 상위 [AdaptiveOverlaySpec.TEXT_ESTIMATE_TOP_FRACTION] 표본의
+     * 평균을 원문 글자색으로 추정합니다.
+     */
+    fun estimateTextColor(innerColors: IntArray, backgroundRgb: Int): Int {
+        val inner = innerColors.filterOpaque()
+        if (inner.isEmpty()) return readableTextColor(backgroundRgb)
+        val distances = DoubleArray(inner.size) { colorDistance(inner[it], backgroundRgb) }
+        val sorted = distances.clone()
+        sorted.sort()
+        val topCount = (inner.size * AdaptiveOverlaySpec.TEXT_ESTIMATE_TOP_FRACTION)
+            .toInt().coerceAtLeast(1).coerceAtMost(inner.size)
+        val cutoff = sorted[inner.size - topCount]
+        var redSum = 0L
+        var greenSum = 0L
+        var blueSum = 0L
+        var n = 0
+        for (i in inner.indices) {
+            if (distances[i] >= cutoff) {
+                redSum += redOf(inner[i])
+                greenSum += greenOf(inner[i])
+                blueSum += blueOf(inner[i])
+                n++
+            }
+        }
+        if (n == 0) return readableTextColor(backgroundRgb)
+        return argb(0xFF, (redSum / n).toInt(), (greenSum / n).toInt(), (blueSum / n).toInt())
+    }
+
+    /**
+     * 글자색 대비를 [AdaptiveOverlaySpec.MIN_CONTRAST] 이상으로 보장합니다.
+     * 추정색이 충분히 진하면 그대로 두고, 부족하면 배경 휘도에 따라 어두운 색(#111827) 또는
+     * 흰색(#FFFFFF)으로 바꿉니다. 중간 휘도에서 둘 다 4.5에 못 미치면 순흑으로 마저 보정합니다.
+     */
+    fun ensureContrast(textColor: Int, backgroundRgb: Int): Int {
+        val bg = opaque(backgroundRgb)
+        val candidate = opaque(textColor)
+        if (BlockOverlayStyle.contrastRatio(candidate, bg) >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return candidate
+        }
+        val darkRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.DARK_TEXT, bg)
+        val lightRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.LIGHT_TEXT, bg)
+        if (darkRatio >= lightRatio && darkRatio >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return AdaptiveOverlaySpec.DARK_TEXT
+        }
+        if (lightRatio > darkRatio && lightRatio >= AdaptiveOverlaySpec.MIN_CONTRAST) {
+            return AdaptiveOverlaySpec.LIGHT_TEXT
+        }
+        // 중간 휘도 구간: #111827·흰색 둘 다 4.5 미만이면 흑/백 극단으로 보정합니다.
+        val blackRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.DEEP_DARK_TEXT, bg)
+        val whiteRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.LIGHT_TEXT, bg)
+        return if (blackRatio >= whiteRatio) {
+            AdaptiveOverlaySpec.DEEP_DARK_TEXT
+        } else {
+            AdaptiveOverlaySpec.LIGHT_TEXT
+        }
+    }
+
+    /** 배경 휘도에 따라 #111827(밝은 배경) 또는 #FFFFFF(어두운 배경) 중 대비가 큰 쪽. */
+    fun readableTextColor(backgroundRgb: Int): Int {
+        val bg = opaque(backgroundRgb)
+        val darkRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.DARK_TEXT, bg)
+        val lightRatio = BlockOverlayStyle.contrastRatio(AdaptiveOverlaySpec.LIGHT_TEXT, bg)
+        return if (darkRatio >= lightRatio) {
+            AdaptiveOverlaySpec.DARK_TEXT
+        } else {
+            AdaptiveOverlaySpec.LIGHT_TEXT
+        }
+    }
+
+    /** 샘플링을 못 했을 때(비트맵 없음 등)의 안전 폴백: 불투명 어두운 상자 + 흰 글씨. */
+    fun fallback(): AdaptiveOverlayStyle = AdaptiveOverlayStyle(
+        backgroundColor = 0xFF111827.toInt(),
+        textColor = AdaptiveOverlaySpec.LIGHT_TEXT,
+        strokeColor = 0,
+        strokeWidthDp = 0f,
+        cornerDp = AdaptiveOverlaySpec.SIMPLE_CORNER_DP,
+        padXDp = AdaptiveOverlaySpec.SIMPLE_PAD_X_DP,
+        padYDp = AdaptiveOverlaySpec.SIMPLE_PAD_Y_DP,
+        minBoxWidthDp = AdaptiveOverlaySpec.MIN_BOX_WIDTH_DP,
+        busy = false,
+        confidence = 0f,
+        sampled = false
+    )
+
+    fun colorDistance(a: Int, b: Int): Double {
+        val dr = (redOf(a) - redOf(b)).toDouble()
+        val dg = (greenOf(a) - greenOf(b)).toDouble()
+        val db = (blueOf(a) - blueOf(b)).toDouble()
+        return sqrt(dr * dr + dg * dg + db * db)
+    }
+
+    private fun quantizedBucket(color: Int): Int =
+        ((color ushr 20 and 0xF) shl 8) or
+            ((color ushr 12 and 0xF) shl 4) or
+            (color ushr 4 and 0xF)
+
+    private fun IntArray.filterOpaque(): IntArray {
+        val result = IntArray(size)
+        var count = 0
+        forEach { color ->
+            if (alphaOf(color) >= 0x80) result[count++] = color
+        }
+        return result.copyOf(count)
+    }
+
+    private fun alphaOf(color: Int): Int = (color ushr 24) and 0xFF
+
+    private fun redOf(color: Int): Int = (color ushr 16) and 0xFF
+
+    private fun greenOf(color: Int): Int = (color ushr 8) and 0xFF
+
+    private fun blueOf(color: Int): Int = color and 0xFF
+
+    private fun opaque(color: Int): Int = color or 0xFF000000.toInt()
+
+    private fun argb(alpha: Int, red: Int, green: Int, blue: Int): Int =
+        (alpha.coerceIn(0, 255) shl 24) or
+            (red.coerceIn(0, 255) shl 16) or
+            (green.coerceIn(0, 255) shl 8) or
+            blue.coerceIn(0, 255)
+}

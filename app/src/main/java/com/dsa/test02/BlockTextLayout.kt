@@ -34,18 +34,26 @@ object BlockTextLayout {
         val fits: Boolean
     )
 
+    /**
+     * v1.27: 화면 맞춤 오버레이는 여백([padXOverride]/[padYOverride])과 세로 성장 한도
+     * ([maxBoxGrowth])를 직접 지정할 수 있습니다. 기본값은 v1.26까지의 다크 카드 계산과 같습니다.
+     */
     fun plan(
         textLength: Int,
         boxWidthPx: Int,
         boxHeightPx: Int,
         maxFontPx: Float,
-        minFontPx: Float = MIN_FONT_PX
+        minFontPx: Float = MIN_FONT_PX,
+        padXOverride: Float? = null,
+        padYOverride: Float? = null,
+        maxBoxGrowth: Float = MAX_BOX_GROWTH
     ): Plan {
         val width = boxWidthPx.coerceAtLeast(24)
         val sourceHeight = boxHeightPx.coerceAtLeast(16)
-        val budget = max(sourceHeight, (sourceHeight * MAX_BOX_GROWTH).toInt())
-        val padX = (width * 0.05f).coerceIn(2f, 10f)
-        val padY = (sourceHeight * 0.10f).coerceIn(2f, 8f)
+        val growth = maxBoxGrowth.coerceAtLeast(1f)
+        val budget = max(sourceHeight, (sourceHeight * growth).toInt())
+        val padX = padXOverride?.coerceAtLeast(0f) ?: (width * 0.05f).coerceIn(2f, 10f)
+        val padY = padYOverride?.coerceAtLeast(0f) ?: (sourceHeight * 0.10f).coerceIn(2f, 8f)
         val available = (width - padX * 2).coerceAtLeast(8f)
         val length = textLength.coerceAtLeast(1)
 

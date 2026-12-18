@@ -21,7 +21,9 @@ data class TranslationConfig(
     val aiProvider: String = AiTranslation.PROVIDER_OPENAI,
     val aiEndpoint: String = "",
     val aiModel: String = "",
-    val aiKey: String = ""
+    val aiKey: String = "",
+    /** v1.27: 원문 위치 번역 상자 모양(OverlayStyleModes.ADAPTIVE 기본 / DARK_CARD 기존). */
+    val overlayStyle: String = OverlayStyleModes.ADAPTIVE
 ) {
     /** 캐시 키에 포함할 설정 지문. 언어·엔진·서버가 바뀌면 이전 캐시를 재사용하지 않습니다. */
     fun cacheKey(): String = listOf(
@@ -109,6 +111,7 @@ object TranslationConfigStore {
     private const val KEY_AI_ENDPOINT = "ai_endpoint"
     private const val KEY_AI_MODEL = "ai_model"
     private const val KEY_AI_KEY = "ai_key"
+    private const val KEY_OVERLAY_STYLE = "overlay_style"
 
     fun load(prefs: SharedPreferences): TranslationConfig = TranslationConfig(
         sourceLang = LanguageCatalog.normalizeSource(prefs.getString(KEY_SOURCE, LanguageCatalog.AUTO)),
@@ -120,7 +123,10 @@ object TranslationConfigStore {
         aiProvider = AiTranslation.normalizeProvider(prefs.getString(KEY_AI_PROVIDER, AiTranslation.PROVIDER_OPENAI)),
         aiEndpoint = prefs.getString(KEY_AI_ENDPOINT, "").orEmpty(),
         aiModel = prefs.getString(KEY_AI_MODEL, "").orEmpty(),
-        aiKey = prefs.getString(KEY_AI_KEY, "").orEmpty()
+        aiKey = prefs.getString(KEY_AI_KEY, "").orEmpty(),
+        overlayStyle = OverlayStyleModes.normalize(
+            prefs.getString(KEY_OVERLAY_STYLE, OverlayStyleModes.ADAPTIVE)
+        )
     )
 
     fun save(prefs: SharedPreferences, config: TranslationConfig) {
@@ -135,6 +141,7 @@ object TranslationConfigStore {
             .putString(KEY_AI_ENDPOINT, config.aiEndpoint.trim())
             .putString(KEY_AI_MODEL, config.aiModel.trim())
             .putString(KEY_AI_KEY, config.aiKey.trim())
+            .putString(KEY_OVERLAY_STYLE, OverlayStyleModes.normalize(config.overlayStyle))
             .apply()
     }
 }
