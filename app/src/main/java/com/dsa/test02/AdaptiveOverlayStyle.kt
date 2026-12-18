@@ -103,6 +103,9 @@ object AdaptiveOverlaySpec {
     /** 폭을 넓힐 때 오른쪽 이웃 블록과 띄우는 여백(dp). */
     const val NEIGHBOR_GAP_DP = 2f
 
+    /** v1.31: 번역 상자가 아래 블록과 겹치지 않도록 남겨 두는 최소 세로 여백(dp). */
+    const val VERTICAL_SAFETY_GAP_DP = 3f
+
     /** 화면 오른쪽 가장자리에서 추가로 비워 두는 여백(dp). */
     const val SCREEN_EDGE_MARGIN_DP = 1f
 

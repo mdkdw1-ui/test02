@@ -24,10 +24,11 @@ class V130LogicTest {
     // ------------------------------------------------------------ 버전
 
     @Test
-    fun versionIs130() {
-        assertEquals(130, AppBrand.VERSION_CODE)
-        assertEquals("1.30", AppBrand.VERSION_NAME)
-        assertEquals("My 화면번역 v1.30", AppBrand.titleWithVersion())
+    fun versionIsAtLeast130() {
+        // v1.31에서 버전이 올라 "130 이상 + build.gradle 일치"로 완화합니다(V125~V129와 같은 방식).
+        assertTrue(AppBrand.VERSION_CODE >= 130)
+        assertEquals("1." + (AppBrand.VERSION_CODE - 100), AppBrand.VERSION_NAME)
+        assertEquals("My 화면번역 v${AppBrand.VERSION_NAME}", AppBrand.titleWithVersion())
     }
 
     @Test
@@ -37,8 +38,7 @@ class V130LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("130", code)
-        assertEquals("1.30", name)
+        assertTrue("130 이상", (code?.toIntOrNull() ?: 0) >= 130)
         assertEquals(AppBrand.VERSION_CODE.toString(), code)
         assertEquals(AppBrand.VERSION_NAME, name)
     }

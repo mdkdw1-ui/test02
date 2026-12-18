@@ -2135,7 +2135,7 @@ class CaptureService : Service() {
             val item = if (adaptiveMode) {
                 addAdaptiveItem(block, blocks, widthPx)
             } else {
-                addCardItem(block, widthPx)
+                addCardItem(block, blocks, widthPx)
             }
             if (item != null) out.add(item)
         }
@@ -2143,16 +2143,42 @@ class CaptureService : Service() {
     }
 
     /** v1.26까지의 다크 네이비 카드(둥근 모서리 12dp·스카이블루 테두리·그림자). */
-    private fun addCardItem(block: TranslatedBlock, widthPx: Int): BlockItem? {
+    private fun addCardItem(
+        block: TranslatedBlock,
+        blocks: List<TranslatedBlock>,
+        widthPx: Int
+    ): BlockItem? {
         val rect = block.rect
         val available = (widthPx - rect.left - 4).coerceAtLeast(64)
         val baseWidth = min(max(rect.width().toFloat(), blockMinBoxWidth), available.toFloat())
+        // v1.31: 병합 문단은 전체 높이가 아니라 원문 1줄 높이 기준으로 글자 크기를 잡습니다.
+        val sourceLineHeightPx = BlockTextLayout.sourceLineHeightPx(
+            rectHeightPx = rect.height(),
+            sourceHeightsPx = block.sourceRects.map { it.height() }
+        )
+        val maxFontPx = max(sourceLineHeightPx * 0.82f, blockMinFontPx)
+        // v1.31: 바로 아래 블록과 겹치지 않는 만큼만 세로로 커질 수 있게 합니다.
+        val belowTopPx = nearestBelowTop(block, blocks)
+        val fallbackBudgetPx = rect.height() * AdaptiveOverlaySpec.MAX_BOX_GROWTH
+        val availableHeightPx = BlockTextLayout.availableHeightPx(
+            boxTopPx = rect.top.toFloat(),
+            belowBoxTopPx = belowTopPx?.toFloat(),
+            safetyGapPx = dp(AdaptiveOverlaySpec.VERTICAL_SAFETY_GAP_DP),
+            fallbackPx = fallbackBudgetPx
+        )
+        val budgetPx = BlockTextLayout.verticalBudgetPx(
+            baseHeightPx = rect.height().toFloat(),
+            sourceLineHeightPx = sourceLineHeightPx,
+            availableHeightPx = availableHeightPx
+        )
+        val maxBoxGrowth = (budgetPx / rect.height().coerceAtLeast(1)).coerceAtLeast(1f)
         var plan = BlockTextLayout.plan(
             textLength = block.translated.length,
             boxWidthPx = baseWidth.toInt(),
             boxHeightPx = rect.height(),
-            maxFontPx = rect.height() * 0.82f,
-            minFontPx = blockMinFontPx
+            maxFontPx = maxFontPx,
+            minFontPx = blockMinFontPx,
+            maxBoxGrowth = maxBoxGrowth
         )
         // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
         val padX = max(plan.padXPx, blockMinPadX)
@@ -2165,8 +2191,9 @@ class CaptureService : Service() {
             textLength = block.translated.length,
             boxWidthPx = boxWidth.toInt(),
             boxHeightPx = rect.height(),
-            maxFontPx = rect.height() * 0.82f,
-            minFontPx = blockMinFontPx
+            maxFontPx = maxFontPx,
+            minFontPx = blockMinFontPx,
+            maxBoxGrowth = maxBoxGrowth
         )
         val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
         // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
@@ -2223,8 +2250,15 @@ class CaptureService : Service() {
         val baseHeight = bottom - top
         val padX = dp(style.padXDp)
         val padY = dp(style.padYDp)
-        val maxFontPx = max(
-            rect.height() * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO, blockMinFontPx
+        // v1.31: 병합 문단(2~3줄)의 전체 높이가 아니라 원문 1줄 높이로 글자 크기를 잡습니다.
+        // v1.30까지는 rect.height()(전체 높이)에 0.95를 곱해 2줄 병합에서 글자가 2배로 커졌습니다.
+        val sourceLineHeightPx = BlockTextLayout.sourceLineHeightPx(
+            rectHeightPx = rect.height(),
+            sourceHeightsPx = block.sourceRects.map { it.height() }
+        )
+        val maxFontPx = BlockTextLayout.maxFontPxForLine(
+            sourceLineHeightPx = sourceLineHeightPx,
+            minFontPx = blockMinFontPx
         )
         val edgeMarginPx = dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP).toInt()
         val neighborGapPx = dp(AdaptiveOverlaySpec.NEIGHBOR_GAP_DP).toInt()
@@ -2245,7 +2279,21 @@ class CaptureService : Service() {
             max(baseWidth.toFloat(), naturalWidth.toFloat())
         ).coerceAtLeast(16f)
         val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
-        val budgetHeight = baseHeight * AdaptiveOverlaySpec.MAX_BOX_GROWTH
+        // v1.31: 번역문이 길어 상자가 세로로 커질 때 바로 아래 블록(날짜·다음 제목)과
+        // 겹치지 않도록 가용 높이를 계산해, 그 안에서 글자 크기를 줄입니다.
+        val belowTopPx = nearestBelowTop(block, blocks)
+        val fallbackBudgetPx = baseHeight * AdaptiveOverlaySpec.MAX_BOX_GROWTH
+        val availableHeightPx = BlockTextLayout.availableHeightPx(
+            boxTopPx = top.toFloat(),
+            belowBoxTopPx = belowTopPx?.let { (it - blockEraseMarginPx).toFloat() },
+            safetyGapPx = dp(AdaptiveOverlaySpec.VERTICAL_SAFETY_GAP_DP),
+            fallbackPx = fallbackBudgetPx
+        )
+        val budgetHeight = BlockTextLayout.verticalBudgetPx(
+            baseHeightPx = baseHeight.toFloat(),
+            sourceLineHeightPx = sourceLineHeightPx,
+            availableHeightPx = availableHeightPx
+        )
         val fontPx = BlockTextLayout.fitFontPx(
             maxFontPx = maxFontPx,
             minFontPx = blockMinFontPx,
@@ -2286,6 +2334,27 @@ class CaptureService : Service() {
             style.backgroundColor or 0xFF000000.toInt(),
             dp(style.cornerDp), adaptive = true
         )
+    }
+
+    /**
+     * v1.31: 바로 아래에 있는(가로로 겹치는) 다른 번역 블록 중 가장 가까운 위쪽 좌표(없으면 null).
+     * 번역 상자가 세로로 커질 때 이 블록을 넘지 않도록 가용 높이를 계산하는 데 씁니다.
+     */
+    private fun nearestBelowTop(
+        block: TranslatedBlock,
+        blocks: List<TranslatedBlock>
+    ): Int? {
+        val rect = block.rect
+        var nearest: Int? = null
+        for (other in blocks) {
+            if (other === block) continue
+            val o = other.rect
+            if (o.right <= rect.left || o.left >= rect.right) continue
+            if (o.top < rect.bottom) continue
+            val current = nearest
+            if (current == null || o.top < current) nearest = o.top
+        }
+        return nearest
     }
 
     /** 세로로 겹치는 오른쪽 이웃 블록 중 가장 가까운 왼쪽 좌표(없으면 null). */

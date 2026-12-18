@@ -87,6 +87,65 @@ object BlockTextLayout {
     }
 
     /**
+     * v1.31: 원문 1줄 높이(px).
+     *
+     * v1.30까지는 병합 문단의 합집합 [rectHeightPx](2~3줄 전체 높이)에 폰트 비율을 곱해
+     * 번역 글자가 원문의 2~3배로 커졌습니다. 이제 [sourceHeightsPx](병합된 개별 원문 줄
+     * 상자 높이들)가 있으면 그 평균을, 없으면(한 줄) [rectHeightPx]를 그대로 씁니다.
+     */
+    fun sourceLineHeightPx(rectHeightPx: Int, sourceHeightsPx: List<Int>): Float {
+        val positive = sourceHeightsPx.filter { it > 0 }
+        if (positive.isEmpty()) return rectHeightPx.coerceAtLeast(1).toFloat()
+        return positive.sum().toFloat() / positive.size
+    }
+
+    /**
+     * v1.31: 원문 1줄 높이 기준 최대 글자 크기(px).
+     * 병합 문단이 여러 줄이어도 전체 높이가 아니라 1줄 높이에 [ratio]를 곱해
+     * 원문 1줄과 같은 크기를 유지합니다.
+     */
+    fun maxFontPxForLine(
+        sourceLineHeightPx: Float,
+        minFontPx: Float,
+        ratio: Float = AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO
+    ): Float = max(sourceLineHeightPx.coerceAtLeast(1f) * ratio, minFontPx.coerceAtLeast(1f))
+
+    /**
+     * v1.31: 바로 아래 번역 블록과 겹치지 않으면서 쓸 수 있는 세로 가용 높이(px).
+     * [belowBoxTopPx]는 아래 블록 상자의 윗변(없으면 null). 아래 블록이 없으면 [fallbackPx]를
+     * 그대로 돌려줍니다.
+     */
+    fun availableHeightPx(
+        boxTopPx: Float,
+        belowBoxTopPx: Float?,
+        safetyGapPx: Float,
+        fallbackPx: Float
+    ): Float {
+        if (belowBoxTopPx == null) return fallbackPx
+        return (belowBoxTopPx - safetyGapPx.coerceAtLeast(0f) - boxTopPx).coerceAtLeast(0f)
+    }
+
+    /**
+     * v1.31: 번역 상자가 세로로 커질 수 있는 예산(px).
+     *
+     * 아래 블록과의 가용 높이가 원문 1줄 높이보다 작으면 극단적인 경우로 보고 기존 성장 예산
+     * ([baseHeightPx] × [maxBoxGrowth])을 그대로 씁니다(최소 글자 + 전체 문장 표시 우선).
+     * 그 밖에는 성장 예산과 가용 높이 중 작은 쪽을 써서 아래 날짜·제목 블록을 가리지 않습니다.
+     */
+    fun verticalBudgetPx(
+        baseHeightPx: Float,
+        sourceLineHeightPx: Float,
+        availableHeightPx: Float,
+        maxBoxGrowth: Float = AdaptiveOverlaySpec.MAX_BOX_GROWTH
+    ): Float {
+        val base = baseHeightPx.coerceAtLeast(1f)
+        val growthBudget = max(base, base * maxBoxGrowth.coerceAtLeast(1f))
+        if (availableHeightPx < sourceLineHeightPx) return growthBudget
+        // 원문을 지우는 기본 상자([base])보다 작게는 줄일 수 없으므로 가용 높이의 바닥은 [base]입니다.
+        return min(growthBudget, max(base, availableHeightPx))
+    }
+
+    /**
      * v1.27: 화면 맞춤 오버레이는 여백([padXOverride]/[padYOverride])과 세로 성장 한도
      * ([maxBoxGrowth])를 직접 지정할 수 있습니다. 기본값은 v1.26까지의 다크 카드 계산과 같습니다.
      */
