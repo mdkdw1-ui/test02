@@ -158,7 +158,7 @@ class V127LogicTest {
         assertTrue(AdaptiveOverlaySpec.BUSY_STROKE_WIDTH_DP > 0f)
         assertTrue("v1.28 대비 하한 6.0 이상", AdaptiveOverlaySpec.MIN_CONTRAST >= 6.0)
         assertTrue("v1.28 세로 성장 한도 3.0 이상", AdaptiveOverlaySpec.MAX_BOX_GROWTH >= 3.0f)
-        assertTrue(AdaptiveOverlaySpec.ERASE_MARGIN_DP in 3.5f..4.0f)
+        assertTrue(AdaptiveOverlaySpec.ERASE_MARGIN_DP in 3.5f..6.0f)
         assertTrue(AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO >= 0.95f)
     }
 

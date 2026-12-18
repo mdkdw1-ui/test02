@@ -33,8 +33,22 @@ object OverlayStyleModes {
  *
  * v1.28: 원문 비침·삐져나옴을 없애기 위해 단순·복잡 배경 모두 100% 불투명으로 원문을 지우고,
  * 지우기 여백을 3.75dp로 넓혔습니다. 글자 크기(0.95)·명암비(6.0)도 함께 올렸습니다.
+ *
+ * v1.29: v1.28 스크린샷에서 박스가 정확히 80% 불투명으로 그려진 것을 확인했습니다. 원인은
+ * 앱 코드가 아니라 Android 12+ DisplayPolicy 가 `TYPE_APPLICATION_OVERLAY` +
+ * `FLAG_NOT_TOUCHABLE` 창의 `LayoutParams.alpha` 를 [SYSTEM_MAX_OBSCURING_OPACITY](0.8)로
+ * 강제로 깎기 때문입니다(터치 통과의 대가, b/218777508). 그래서 [CaptureService] 는 이제
+ * 이 플래그를 쓰지 않고 **블록마다 그 블록 크기만 한 작은 창**으로 띄워 100% 불투명으로 그립니다.
+ * 지우기 여백도 3.75dp → 6dp 로 넓혀 OCR 상자가 타이트하게 잡은 끝 글자까지 덮습니다.
  */
 object AdaptiveOverlaySpec {
+    /**
+     * v1.29: Android 12+ 가 SAW([android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY])
+     * + NOT_TOUCHABLE 창에 강제로 씌우는 최대 불투명도(기본값 0.8).
+     * 이 값보다 높은 alpha 를 그런 창에 주면 시스템이 이 값으로 깎아 버립니다.
+     */
+    const val SYSTEM_MAX_OBSCURING_OPACITY = 0.8f
+
     /** 단순 배경: 원문을 완전히 덮어 지우는 불투명 배경. */
     const val SIMPLE_BACKGROUND_ALPHA = 0xFF
 
@@ -74,8 +88,8 @@ object AdaptiveOverlaySpec {
     /** 배경 중간 휘도에서 #111827·흰색 모두 6.0에 못 미칠 때 쓰는 순흑 보정. */
     val DEEP_DARK_TEXT: Int = 0xFF000000.toInt()
 
-    /** 원문 자국(안티앨리어싱·삐져나온 획)까지 덮도록 상자를 바깥으로 넓히는 값(dp). v1.28: 1 → 3.75. */
-    const val ERASE_MARGIN_DP = 3.75f
+    /** 원문 자국(안티앨리어싱·삐져나온 획)까지 덮도록 상자를 바깥으로 넓히는 값(dp). v1.28: 3.75 → v1.29: 6. */
+    const val ERASE_MARGIN_DP = 6f
 
     /** 원문 줄 높이 대비 번역 글자 최대 크기 비율. v1.28: 0.86 → 0.95. */
     const val MAX_FONT_HEIGHT_RATIO = 0.95f

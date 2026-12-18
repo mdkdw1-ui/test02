@@ -25,15 +25,19 @@ data class TranslatedBlock(
     val original: String,
     val translated: String,
     /** v1.27: 캡처 비트맵에서 샘플링한 화면 맞춤 스타일(다크 카드 모드·폴백이면 null). */
-    val style: AdaptiveOverlayStyle? = null
+    val style: AdaptiveOverlayStyle? = null,
+    /** v1.29: 병합된 문단을 이루는 개별 OCR 줄 상자들(한 줄이면 비어 있음). */
+    val sourceRects: List<Rect> = emptyList()
 )
 
-/** OCR이 찾은 한 줄. rect는 넘긴 비트맵 기준 좌표입니다. */
+/** OCR이 찾은 한 줄(또는 v1.29 문단 병합으로 묶인 한 문단). rect는 넘긴 비트맵 기준 좌표입니다. */
 data class RawLine(
     val text: String,
     val rect: Rect,
     /** v1.27: 이 줄 주변 색에서 계산한 화면 맞춤 스타일. */
-    val style: AdaptiveOverlayStyle? = null
+    val style: AdaptiveOverlayStyle? = null,
+    /** v1.29: 병합된 문단을 이루는 개별 OCR 줄 상자들(한 줄이면 비어 있음). */
+    val sourceRects: List<Rect> = emptyList()
 )
 
 /**
@@ -97,15 +101,18 @@ object Translator {
             if (input !== bitmap) input.recycle()
             val lines = toLines(text)
             val mapped = if (plan.isScaled) {
+                fun scaleRect(rect: Rect) = Rect(
+                    (rect.left * plan.scaleX).toInt(),
+                    (rect.top * plan.scaleY).toInt(),
+                    (rect.right * plan.scaleX).toInt(),
+                    (rect.bottom * plan.scaleY).toInt()
+                )
                 lines.map { line ->
                     RawLine(
                         line.text,
-                        Rect(
-                            (line.rect.left * plan.scaleX).toInt(),
-                            (line.rect.top * plan.scaleY).toInt(),
-                            (line.rect.right * plan.scaleX).toInt(),
-                            (line.rect.bottom * plan.scaleY).toInt()
-                        )
+                        scaleRect(line.rect),
+                        line.style,
+                        line.sourceRects.map { scaleRect(it) }
                     )
                 }
             } else {
@@ -183,16 +190,24 @@ object Translator {
             }
     }
 
-    private fun toLines(text: Text?): List<RawLine> {
+    /**
+     * v1.29: ML Kit `TextBlock`/`Line` 목록을 [OcrParagraphMerger] 로 문단 단위로 병합합니다.
+     * 병합된 줄은 합집합 rect 와 개별 줄 상자(sourceRects)를 함께 들고 나갑니다.
+     */
+    internal fun toLines(text: Text?): List<RawLine> {
         if (text == null) return emptyList()
-        val out = ArrayList<RawLine>()
-        for (block in text.textBlocks) {
+        val input = ArrayList<OcrParagraphMerger.Line>()
+        for ((blockIndex, block) in text.textBlocks.withIndex()) {
             val lines = block.lines
             if (lines.isEmpty()) {
                 val box = block.boundingBox
                 val body = block.text.trim()
                 if (box != null && body.isNotEmpty() && box.height() >= 6 && box.width() >= 6) {
-                    out.add(RawLine(body, Rect(box)))
+                    input.add(
+                        OcrParagraphMerger.Line(
+                            body, box.left, box.top, box.right, box.bottom, blockIndex
+                        )
+                    )
                 }
                 continue
             }
@@ -201,8 +216,27 @@ object Translator {
                 val body = line.text.trim()
                 if (body.isEmpty()) continue
                 if (box.width() < 6 || box.height() < 6) continue
-                out.add(RawLine(body, Rect(box)))
+                input.add(
+                    OcrParagraphMerger.Line(
+                        body, box.left, box.top, box.right, box.bottom, blockIndex
+                    )
+                )
             }
+        }
+        val out = ArrayList<RawLine>()
+        for (paragraph in OcrParagraphMerger.merge(input)) {
+            val sources = if (paragraph.parts.size > 1) {
+                paragraph.parts.map { part -> Rect(part.left, part.top, part.right, part.bottom) }
+            } else {
+                emptyList()
+            }
+            out.add(
+                RawLine(
+                    paragraph.text,
+                    Rect(paragraph.left, paragraph.top, paragraph.right, paragraph.bottom),
+                    sourceRects = sources
+                )
+            )
         }
         return out.distinctBy { it.text + "@" + it.rect.left + "," + it.rect.top }
     }
@@ -250,7 +284,8 @@ object Translator {
                         lines[index].rect,
                         lines[index].text,
                         translated,
-                        lines[index].style
+                        lines[index].style,
+                        lines[index].sourceRects
                     )
                 )
             }

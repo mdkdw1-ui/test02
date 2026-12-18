@@ -18,21 +18,34 @@ object AdaptiveOverlayAnalyzer {
         if (lines.isEmpty()) return lines
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return lines
         return lines.map { line ->
-            line.copy(style = analyze(bitmap, line.rect))
+            line.copy(style = analyze(bitmap, line.rect, line.sourceRects))
         }
     }
 
-    /** 사각형 하나의 주변·내부 색을 샘플링해 스타일을 정합니다. */
-    fun analyze(bitmap: Bitmap, rect: Rect): AdaptiveOverlayStyle {
+    /**
+     * 사각형 하나의 주변·내부 색을 샘플링해 스타일을 정합니다.
+     *
+     * v1.29: [sourceRects] 는 문단으로 병합된 개별 원문 줄 상자들입니다. 있으면 바깥 링 표본을
+     * 개별 줄마다 돌려(문단 사이 빈틈이 아니라 실제 원문 줄 주변의 배경을 읽게) 모읍니다.
+     */
+    fun analyze(
+        bitmap: Bitmap,
+        rect: Rect,
+        sourceRects: List<Rect> = emptyList()
+    ): AdaptiveOverlayStyle {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             return AdaptiveOverlayPolicy.fallback()
         }
         val width = rect.width()
         val height = rect.height()
         if (width <= 0 || height <= 0) return AdaptiveOverlayPolicy.fallback()
-        val edgePoints = AdaptiveSampleGrid.ringPoints(
-            rect.left, rect.top, rect.right, rect.bottom
-        )
+        val boxes = sourceRects.filter { it.width() > 0 && it.height() > 0 }.ifEmpty { listOf(rect) }
+        val edgePoints = ArrayList<SamplePoint>()
+        for (box in boxes) {
+            edgePoints.addAll(
+                AdaptiveSampleGrid.ringPoints(box.left, box.top, box.right, box.bottom)
+            )
+        }
         val innerPoints = AdaptiveSampleGrid.innerPoints(
             rect.left, rect.top, rect.right, rect.bottom
         )

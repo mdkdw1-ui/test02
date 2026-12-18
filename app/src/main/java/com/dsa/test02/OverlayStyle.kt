@@ -3,7 +3,7 @@ package com.dsa.test02
 import kotlin.math.pow
 
 /**
- * v1.24: 원문 글자 위에 얹는 번역 카드([CaptureService]의 BlockOverlayView)의 모양값.
+ * v1.24: 원문 글자 위에 얹는 번역 카드([CaptureService]의 블록 창 BlockCardView)의 모양값.
  *
  * v1.23까지는 배경 알파가 0xE0(88%)이라 밝은 화면·사진 위에서 뒤의 원문이 비쳐
  * 글자가 흐려 보였습니다. v1.24는 배경을 0xF4(96%)까지 올려 원문을 깔끔하게 덮고,

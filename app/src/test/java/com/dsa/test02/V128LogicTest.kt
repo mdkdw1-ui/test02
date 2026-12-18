@@ -22,10 +22,11 @@ class V128LogicTest {
     // ------------------------------------------------------------ 버전
 
     @Test
-    fun versionIs128() {
-        assertEquals(128, AppBrand.VERSION_CODE)
-        assertEquals("1.28", AppBrand.VERSION_NAME)
-        assertEquals("My 화면번역 v1.28", AppBrand.titleWithVersion())
+    fun versionIsAtLeast128() {
+        // v1.29에서 버전이 올라 "128 이상 + build.gradle 일치"로 완화합니다(V125~V127과 같은 방식).
+        assertTrue(AppBrand.VERSION_CODE >= 128)
+        assertEquals("1." + (AppBrand.VERSION_CODE - 100), AppBrand.VERSION_NAME)
+        assertEquals("My 화면번역 v${AppBrand.VERSION_NAME}", AppBrand.titleWithVersion())
     }
 
     @Test
@@ -35,8 +36,6 @@ class V128LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("128", code)
-        assertEquals("1.28", name)
         assertEquals(AppBrand.VERSION_CODE.toString(), code)
         assertEquals(AppBrand.VERSION_NAME, name)
     }
@@ -117,8 +116,8 @@ class V128LogicTest {
     @Test
     fun visibilityConstantsMeetV128Targets() {
         assertTrue(
-            "지우기 여백은 3.5~4dp",
-            AdaptiveOverlaySpec.ERASE_MARGIN_DP in 3.5f..4.0f
+            "지우기 여백은 3.5dp 이상 (v1.29에서 6dp로 확대)",
+            AdaptiveOverlaySpec.ERASE_MARGIN_DP in 3.5f..6.0f
         )
         assertTrue("글자 높이 비율 0.95 이상", AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO >= 0.95f)
         assertTrue("명암비 하한 6.0 이상", AdaptiveOverlaySpec.MIN_CONTRAST >= 6.0)

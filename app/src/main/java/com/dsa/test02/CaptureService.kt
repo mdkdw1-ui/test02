@@ -66,9 +66,9 @@ import kotlin.math.min
  *   가리기 **직전** 한 번뿐이고, 가린 뒤 정지 화면이라 프레임이 오지 않으면 강제
  *   리프레시로 한 장을 만들어 최대 3번까지 시도합니다(예전에는 들어온 한 장을 버리고
  *   "캡처에 실패했습니다."로 끝났습니다).
- * - 번역 상자는 창을 블록마다 띄우지 않고 전체 화면 뷰 하나에 그립니다. 숨기고
- *   보이는 데 드는 비용이 한 번이고, [WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE]
- *   이라 아래 앱을 그대로 조작할 수 있습니다.
+ * - v1.29: 번역 상자는 블록마다 그 블록 크기만 한 작은 창 하나로 띄웁니다.
+ *   (v1.28까지의 전체 화면 창 + FLAG_NOT_TOUCHABLE 은 Android 12+ 에서 시스템이 창 alpha 를
+ *   0.8로 깎아 원문이 비쳐 보였습니다.) 상자 밖 터치는 아래 앱으로 그대로 통과합니다.
  * - 화면을 돌리면 ImageReader를 새로 만들어 VirtualDisplay 표면을 갈아 끼웁니다.
  *   예전처럼 크기만 resize하면 프레임이 잘리거나 늘어납니다.
  * - 비트맵은 쓰고 나면 즉시 recycle합니다(전체 화면 한 장이 10MB 안팎).
@@ -80,7 +80,9 @@ class CaptureService : Service() {
     private var menuView: LinearLayout? = null
     private var regionView: RegionView? = null
     private var resultView: ScrollView? = null
-    private var blockOverlay: BlockOverlayView? = null
+    // v1.29: 번역 블록마다 작은 창 하나(전체 화면 창 + NOT_TOUCHABLE 은 시스템이 알파를 0.8로 깎음)
+    private val blockWindows = ArrayList<BlockWindow>()
+    private var blockOverlaySignature = 0L
     private var statusView: TextView? = null
 
     /**
@@ -93,9 +95,7 @@ class CaptureService : Service() {
     private val gate = RequestGate()
     private val captureTimeoutRunnable = Runnable { onCaptureTimeout() }
 
-    // v1.26: 카드 탭으로 복사하는 투명 터치 창들(카드 자리만 차지)
-    private val cardTouchLayers = ArrayList<View>()
-    private var cardLayerSignature = 0
+    // v1.26: 카드 탭으로 복사(v1.29부터는 블록 창이 직접 받음, 기본 꺼짐)
     private var cardTapEnabled = true
 
     // v1.26: 최근 번역 기록 · 결과 창 원문/번역문 전환
@@ -657,7 +657,8 @@ class CaptureService : Service() {
                 cardTapEnabled = value
                 getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
                     .edit().putBoolean(KEY_CARD_TAP, value).apply()
-                if (value) rebuildCardTouchLayers(lastBlocks) else clearCardTouchLayers()
+                // v1.29: 블록 창이 직접 탭을 받으므로 켜짐/꺼짐만 반영하면 됩니다.
+                refreshBlockTapEnabled()
                 showStatus(
                     if (value) "카드 탭 복사 켜짐 · 카드를 누르면 번역문, 길게 누르면 원문" else "카드 탭 복사 꺼짐",
                     autoHideMs = 2_200
@@ -1445,7 +1446,7 @@ class CaptureService : Service() {
             restoreChromeAfterCapture()
             updateBubbleState()
         }
-        if (blockOverlay != null || cardTouchLayers.isNotEmpty()) {
+        if (blockWindows.isNotEmpty()) {
             clearBlocks()
             hideHistoryPanel()
             showStatus("화면 크기가 바뀌어 번역 상자를 지웠습니다 · 다시 번역해 주세요", autoHideMs = 2_400)
@@ -1555,7 +1556,15 @@ class CaptureService : Service() {
                                 line.rect.right + offsetX,
                                 line.rect.bottom + offsetY
                             ),
-                            line.style
+                            line.style,
+                            line.sourceRects.map { source ->
+                                Rect(
+                                    source.left + offsetX,
+                                    source.top + offsetY,
+                                    source.right + offsetX,
+                                    source.bottom + offsetY
+                                )
+                            }
                         )
                     }
                 }
@@ -1746,80 +1755,9 @@ class CaptureService : Service() {
     private fun clearBlocks() {
         stopMotionWatch()
         pendingBlockRender = null
-        clearCardTouchLayers()
-        removeOverlay(blockOverlay)
-        blockOverlay = null
+        clearBlockWindows()
+        blockOverlaySignature = 0
         lastBlocks = emptyList()
-    }
-
-    /**
-     * v1.26: 번역 카드 자리마다 투명한 터치 창을 얹어 탭/길게 누르기 복사를 받습니다.
-     * 창 전체를 터치 가능하게 만들면 아래 앱을 조작할 수 없으므로 카드 크기만큼만 얹습니다.
-     */
-    private fun rebuildCardTouchLayers(blocks: List<TranslatedBlock>) {
-        if (!cardTapEnabled || blocks.isEmpty()) {
-            clearCardTouchLayers()
-            return
-        }
-        if (!::windowManager.isInitialized) return
-        val screen = physicalDisplaySize()
-        val boxes = blocks.map { block ->
-            ScreenBox(block.rect.left, block.rect.top, block.rect.right, block.rect.bottom)
-        }
-        // 번역이 줄마다 도착할 때마다 창을 다시 만들면 화면이 버벅입니다.
-        // 카드 자리(좌표)가 그대로면 그대로 두고, 복사할 때 최신 번역문을 읽습니다.
-        val signature = boxes.fold(boxes.size) { acc, box -> acc * 31 + box.hashCode() }
-        if (signature == cardLayerSignature && cardTouchLayers.isNotEmpty()) return
-        clearCardTouchLayers()
-        cardLayerSignature = signature
-        val layers = BlockTapSpec.planLayers(boxes, screen.x, screen.y)
-        for (box in layers) {
-            val index = BlockTapSpec.indexAt(
-                boxes, box.left + box.width / 2f, box.top + box.height / 2f
-            )
-            if (index < 0) continue
-            addCardTouchLayer(box, index, blocks.size)
-        }
-    }
-
-    private fun clearCardTouchLayers() {
-        cardLayerSignature = 0
-        if (cardTouchLayers.isEmpty()) return
-        for (view in cardTouchLayers) removeOverlay(view)
-        cardTouchLayers.clear()
-    }
-
-    private fun addCardTouchLayer(box: ScreenBox, index: Int, total: Int) {
-        val layer = View(this)
-        val params = overlayParams(
-            box.width,
-            box.height,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = box.left
-            y = box.top
-        }
-        var downAt = 0L
-        layer.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downAt = SystemClock.uptimeMillis()
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val longPress = BlockTapSpec.isLongPress(
-                        downAt, SystemClock.uptimeMillis()
-                    )
-                    // 창을 만든 뒤 번역문이 바뀌었을 수 있으니 누를 때 최신 블록을 읽습니다.
-                    lastBlocks.getOrNull(index)?.let { copyBlock(it, original = longPress, total = total) }
-                    true
-                }
-                else -> true
-            }
-        }
-        runCatching { windowManager.addView(layer, params) }
-            .onSuccess { cardTouchLayers.add(layer) }
     }
 
     /** 카드 탭/길게 누르기: 번역문 또는 원문을 클립보드로 복사하고 짧게 알립니다. */
@@ -1850,35 +1788,23 @@ class CaptureService : Service() {
         }, BLOCK_RENDER_INTERVAL_MS)
     }
 
+    /**
+     * v1.29: 번역이 도착하는 대로 블록별 작은 창을 갱신합니다.
+     * 상자 위치·크기·번역문이 그대로면 창을 다시 만들지 않습니다(깜빡임·비용 방지).
+     */
     private fun showBlocks(blocks: List<TranslatedBlock>) {
-        val view = blockOverlay ?: createBlockOverlay() ?: return
-        view.setBlocks(
-            blocks,
-            physicalDisplaySize().x,
-            OverlayStyleModes.normalize(ProjectionHolder.config.overlayStyle)
-        )
+        if (!::windowManager.isInitialized) return
+        val width = physicalDisplaySize().x
+        val styleMode = OverlayStyleModes.normalize(ProjectionHolder.config.overlayStyle)
+        val items = planBlockItems(blocks, width, styleMode)
+        val signature = blockSignature(items, styleMode)
+        if (signature != blockOverlaySignature || blockWindows.isEmpty()) {
+            rebuildBlockWindows(items)
+            blockOverlaySignature = signature
+        }
         lastBlocks = blocks
-        rebuildCardTouchLayers(blocks)
         hideStatus()
         updateBubbleState()
-    }
-
-    private fun createBlockOverlay(): BlockOverlayView? {
-        val created = BlockOverlayView(this)
-        val size = physicalDisplaySize()
-        val params = overlayParams(
-            size.x,
-            size.y,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-            fullScreen = true
-        )
-        return try {
-            windowManager.addView(created, params)
-            blockOverlay = created
-            created
-        } catch (_: RuntimeException) {
-            null
-        }
     }
 
     // ------------------------------------------------------- history (v1.26)
@@ -2009,9 +1935,9 @@ class CaptureService : Service() {
         stopMotionWatch()
         if (capturing || exiting) return
         val anchor = blockAnchorGrid ?: return
-        val view = blockOverlay ?: return
+        if (blockWindows.isEmpty()) return
         val rects = ArrayList<MotionRect>()
-        rects.addAll(view.screenRects())
+        rects.addAll(blockScreenRects())
         viewScreenRect(statusView)?.let { rects.add(it) }
         viewScreenRect(floatButton)?.let { rects.add(it) }
         motionVisible = ScreenMotionPolicy.maskForRects(
@@ -2063,26 +1989,324 @@ class CaptureService : Service() {
     }
 
     /**
-     * 원문 위치에 번역문을 그리는 전체 화면 뷰(창 하나).
+     * v1.29: 원문 위치 번역을 블록마다 작은 창 하나로 그리는 계층.
      *
-     * v1.24: 뒤 원문이 비치지 않게 배경을 96% 불투명 다크 네이비로 덮고,
-     * 스카이블루 테두리·부드러운 그림자·고대비 미디엄 글자로 다듬었습니다.
-     * 모양값은 [BlockOverlayStyle] 에 모아 두어 단위 테스트로 검증합니다.
+     * v1.28까지는 전체 화면 크기 창 하나에 `FLAG_NOT_TOUCHABLE` 로 모든 상자를 그렸는데,
+     * Android 12+ 의 `DisplayPolicy.adjustWindowParamsLw` 가 `TYPE_APPLICATION_OVERLAY` +
+     * `FLAG_NOT_TOUCHABLE` 창의 `alpha` 를 `maximumObscuringOpacityForTouch`(기본 0.8)로
+     * 강제로 깎아 버립니다(터치를 통과시키는 대가, b/218777508). 그래서 배경을 0xFF 로
+     * 그려도 화면에는 정확히 80% 불투명으로 나와 원문이 20% 비쳐 보였습니다.
+     *
+     * v1.29는 이 플래그를 아예 쓰지 않고, **번역 블록 하나마다 그 블록 상자 크기만 한 창**을
+     * 띄웁니다.
+     * - `FLAG_NOT_TOUCHABLE` 이 없으므로 시스템이 알파를 깎지 않아 100% 불투명으로 그려집니다.
+     * - 창 프레임(번역 상자) 밖의 터치는 `FLAG_NOT_TOUCH_MODAL` 덕에 아래 앱으로 그대로 통과합니다.
+     * - 상자 안 터치는 탭=번역문 복사, 길게=원문 복사('카드 복사' 설정을 켰을 때).
+     *
+     * 좌표 계산은 v1.28의 전체 화면 오버레이 로직을 그대로 옮긴 것입니다: 지우기 여백(6dp)으로
+     * 원문 줄 상자를 넓히고, 병합 문단의 개별 줄 상자(sourceRects)까지 합쳐 덮습니다.
+     * 모양값은 [BlockOverlayStyle]·[AdaptiveOverlaySpec] 에 모아 두어 단위 테스트로 검증합니다.
      */
-    private class BlockOverlayView(context: Context) : View(context) {
-        private class Item(
-            val box: RectF,
-            val layout: StaticLayout,
-            val strokeLayout: StaticLayout?,
-            val padX: Float,
-            val padY: Float,
-            val backgroundColor: Int,
-            val cornerRadiusPx: Float,
-            val adaptive: Boolean
-        )
+    private class BlockWindow(
+        val view: BlockCardView,
+        val params: WindowManager.LayoutParams,
+        val screenRect: MotionRect
+    )
 
-        private val items = ArrayList<Item>()
-        private var screenWidthPx = 0
+    /** 블록 하나의 그림 계획(상자 좌표는 화면 좌표). */
+    private class BlockItem(
+        val box: RectF,
+        val layout: StaticLayout,
+        val strokeLayout: StaticLayout?,
+        val padX: Float,
+        val padY: Float,
+        val backgroundColor: Int,
+        val cornerRadiusPx: Float,
+        val adaptive: Boolean,
+        val block: TranslatedBlock,
+        val windowLeft: Int,
+        val windowTop: Int,
+        val windowWidth: Int,
+        val windowHeight: Int
+    )
+
+    private val blockEraseMarginPx by lazy { dp(AdaptiveOverlaySpec.ERASE_MARGIN_DP).toInt() }
+    private val blockMinFontPx by lazy {
+        max(BlockTextLayout.MIN_FONT_PX, dp(BlockOverlayStyle.MIN_FONT_DP))
+    }
+    private val blockLineSpacingExtra by lazy { dp(BlockOverlayStyle.LINE_SPACING_EXTRA_DP) }
+    private val blockCornerPx by lazy { dp(BlockOverlayStyle.CORNER_DP) }
+    private val blockEdgePx by lazy { dp(BlockOverlayStyle.BORDER_DP) }
+    private val blockShadowOffsetPx by lazy { dp(BlockOverlayStyle.SHADOW_OFFSET_DP) }
+    private val blockShadowSpreadPx by lazy { dp(BlockOverlayStyle.SHADOW_SPREAD_DP) }
+    private val blockMinPadX by lazy { dp(BlockOverlayStyle.MIN_PAD_X_DP) }
+    private val blockMinPadY by lazy { dp(BlockOverlayStyle.MIN_PAD_Y_DP) }
+    private val blockMinBoxWidth by lazy { dp(BlockOverlayStyle.MIN_BOX_WIDTH_DP) }
+    private val blockShadowPadPx by lazy {
+        kotlin.math.ceil(
+            blockShadowSpreadPx * BlockOverlayStyle.SHADOW_LAYERS + blockShadowOffsetPx * 1.6f
+        ).toInt() + 1
+    }
+
+    /** v1.29: 블록 목록을 창 하나하나의 그림 계획으로 바꿉니다. */
+    private fun planBlockItems(
+        blocks: List<TranslatedBlock>,
+        screenWidth: Int,
+        styleMode: String
+    ): List<BlockItem> {
+        val widthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
+        val adaptiveMode = OverlayStyleModes.isAdaptive(styleMode)
+        val out = ArrayList<BlockItem>()
+        for (block in blocks) {
+            val rect = block.rect
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            val item = if (adaptiveMode) {
+                addAdaptiveItem(block, blocks, widthPx)
+            } else {
+                addCardItem(block, widthPx)
+            }
+            if (item != null) out.add(item)
+        }
+        return out
+    }
+
+    /** v1.26까지의 다크 네이비 카드(둥근 모서리 12dp·스카이블루 테두리·그림자). */
+    private fun addCardItem(block: TranslatedBlock, widthPx: Int): BlockItem? {
+        val rect = block.rect
+        val available = (widthPx - rect.left - 4).coerceAtLeast(64)
+        val baseWidth = min(max(rect.width().toFloat(), blockMinBoxWidth), available.toFloat())
+        var plan = BlockTextLayout.plan(
+            textLength = block.translated.length,
+            boxWidthPx = baseWidth.toInt(),
+            boxHeightPx = rect.height(),
+            maxFontPx = rect.height() * 0.82f,
+            minFontPx = blockMinFontPx
+        )
+        // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
+        val padX = max(plan.padXPx, blockMinPadX)
+        val padY = max(plan.padYPx, blockMinPadY)
+        val boxWidth = min(
+            max(baseWidth, plan.boxWidthPx + (padX - plan.padXPx) * 2f),
+            available.toFloat()
+        )
+        plan = BlockTextLayout.plan(
+            textLength = block.translated.length,
+            boxWidthPx = boxWidth.toInt(),
+            boxHeightPx = rect.height(),
+            maxFontPx = rect.height() * 0.82f,
+            minFontPx = blockMinFontPx
+        )
+        val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
+        // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
+        val paint = makeTextPaint(BlockOverlayStyle.TEXT, plan.fontPx, bold = true)
+        // v1.28: 추정 maxLines 대신 문장 전체를 레이아웃에 담고 상자 높이를 레이아웃에 맞춥니다.
+        val layout = buildLayout(block.translated, paint, textWidth)
+        val boxHeight = BlockTextLayout.boxHeightFor(
+            layout.height, padY, rect.height().toFloat()
+        )
+        val box = RectF(
+            rect.left.toFloat(), rect.top.toFloat(),
+            rect.left + boxWidth, rect.top + boxHeight
+        )
+        return makeBlockItem(
+            block, box, layout, null, padX, padY,
+            BlockOverlayStyle.BACKGROUND, blockCornerPx, adaptive = false
+        )
+    }
+
+    /**
+     * v1.28: 원본 화면 맞춤 상자(v1.29부터는 자기 창에 그리도록 계획만 만듭니다).
+     * - 단순·복잡 배경 모두 100% 불투명 배경색으로 원문을 완전히 지웁니다(원문 비침 제거).
+     * - 지우기 여백을 6dp로 넓히고, 병합 문단의 개별 원문 줄 상자(sourceRects)까지 합쳐
+     *   원문 글자 획이 상자 밖으로 삐져나오지 않게 합니다.
+     * - 글자 크기는 원문 글자 높이의 0.95배에서 시작해, 실제 레이아웃 높이를 재며
+     *   예산(원문 높이 × 3.5) 안에 들어오는 가장 큰 크기로 고릅니다. 최소 크기에서도
+     *   넘치면 상자 높이를 필요한 만큼 늘여 문장이 절대 중간에 잘리지 않습니다.
+     * - 오른쪽 이웃·화면 여백을 침범하지 않는 선에서 상자 폭을 최대 1.3배까지 넓힙니다.
+     */
+    private fun addAdaptiveItem(
+        block: TranslatedBlock,
+        blocks: List<TranslatedBlock>,
+        widthPx: Int
+    ): BlockItem? {
+        val style = block.style ?: AdaptiveOverlayPolicy.fallback()
+        val rect = block.rect
+        // v1.29: 병합된 문단은 개별 원문 줄 상자까지 모두 덮도록 합집합을 구합니다.
+        var sourceLeft = rect.left
+        var sourceTop = rect.top
+        var sourceRight = rect.right
+        var sourceBottom = rect.bottom
+        for (source in block.sourceRects) {
+            sourceLeft = min(sourceLeft, source.left)
+            sourceTop = min(sourceTop, source.top)
+            sourceRight = max(sourceRight, source.right)
+            sourceBottom = max(sourceBottom, source.bottom)
+        }
+        val left = max(0, sourceLeft - blockEraseMarginPx)
+        val top = max(0, sourceTop - blockEraseMarginPx)
+        val right = min(widthPx, sourceRight + blockEraseMarginPx)
+        val bottom = max(top + 1, sourceBottom + blockEraseMarginPx)
+        if (right <= left || bottom <= top) return null
+        val baseWidth = right - left
+        val baseHeight = bottom - top
+        val padX = dp(style.padXDp)
+        val padY = dp(style.padYDp)
+        val maxFontPx = max(
+            rect.height() * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO, blockMinFontPx
+        )
+        val edgeMarginPx = dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP).toInt()
+        val neighborGapPx = dp(AdaptiveOverlaySpec.NEIGHBOR_GAP_DP).toInt()
+        val availableWidth = BlockTextLayout.availableWidthPx(
+            baseWidthPx = baseWidth,
+            leftPx = left,
+            screenWidthPx = widthPx,
+            rightEdgeMarginPx = edgeMarginPx,
+            nextBlockLeftPx = rightNeighborLeft(block, blocks),
+            neighborGapPx = neighborGapPx
+        )
+        // 번역문이 한 줄로 원문 폭보다 길 때만, 이웃·화면 여백 안에서 폭을 조금 넓힙니다.
+        val probePaint = makeTextPaint(style.textColor, maxFontPx, bold = true)
+        val naturalWidth =
+            ceil(probePaint.measureText(block.translated)).toInt() + ceil(padX * 2f).toInt()
+        val boxWidth = min(
+            availableWidth.toFloat(),
+            max(baseWidth.toFloat(), naturalWidth.toFloat())
+        ).coerceAtLeast(16f)
+        val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
+        val budgetHeight = baseHeight * AdaptiveOverlaySpec.MAX_BOX_GROWTH
+        val fontPx = BlockTextLayout.fitFontPx(
+            maxFontPx = maxFontPx,
+            minFontPx = blockMinFontPx,
+            budgetHeightPx = budgetHeight
+        ) { candidateFont ->
+            val probe = makeTextPaint(style.textColor, candidateFont, bold = true)
+            buildLayout(
+                block.translated, probe, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+            ).height + padY * 2f
+        }
+        val fillPaint = makeTextPaint(style.textColor, fontPx, bold = true)
+        val layout = buildLayout(
+            block.translated, fillPaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+        )
+        val strokeLayout = if (style.busy && style.strokeWidthDp > 0f) {
+            val strokePaint = makeTextPaint(style.strokeColor, fontPx, bold = true).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = dp(style.strokeWidthDp)
+                strokeJoin = Paint.Join.ROUND
+            }
+            buildLayout(
+                block.translated, strokePaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
+            )
+        } else {
+            null
+        }
+        // 예산을 넘더라도 문장 전체가 들어가는 높이로 늘입니다(잘림 없음).
+        val boxHeight = BlockTextLayout.boxHeightFor(
+            layout.height, padY, baseHeight.toFloat()
+        )
+        val box = RectF(
+            left.toFloat(), top.toFloat(),
+            left + boxWidth, top + boxHeight
+        )
+        return makeBlockItem(
+            block, box, layout, strokeLayout, padX, padY,
+            // v1.28: 어떤 스타일이든 원문이 비치지 않도록 알파를 100%로 보장합니다.
+            style.backgroundColor or 0xFF000000.toInt(),
+            dp(style.cornerDp), adaptive = true
+        )
+    }
+
+    /** 세로로 겹치는 오른쪽 이웃 블록 중 가장 가까운 왼쪽 좌표(없으면 null). */
+    private fun rightNeighborLeft(
+        block: TranslatedBlock,
+        blocks: List<TranslatedBlock>
+    ): Int? {
+        val rect = block.rect
+        var nearest: Int? = null
+        for (other in blocks) {
+            if (other === block) continue
+            val o = other.rect
+            if (o.left < rect.right - 1) continue
+            if (o.bottom <= rect.top - blockEraseMarginPx || o.top >= rect.bottom + blockEraseMarginPx) {
+                continue
+            }
+            val current = nearest
+            if (current == null || o.left < current) nearest = o.left
+        }
+        return nearest
+    }
+
+    private fun makeTextPaint(color: Int, textSizePx: Float, bold: Boolean): TextPaint =
+        TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            isSubpixelText = true
+            if (bold) isFakeBoldText = true
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            textSize = textSizePx
+        }
+
+    /**
+     * v1.28: maxLines 제한과 말줄임(…)을 없앴습니다. 문장 전체가 레이아웃에 들어가고,
+     * 상자 높이는 호출 쪽이 [BlockTextLayout.boxHeightFor]로 레이아웃 전체 높이에 맞춥니다.
+     */
+    private fun buildLayout(
+        text: String,
+        paint: TextPaint,
+        textWidth: Int,
+        lineSpacingMult: Float = BlockOverlayStyle.LINE_SPACING_MULT
+    ): StaticLayout = StaticLayout.Builder
+        .obtain(text, 0, text.length, paint, textWidth)
+        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+        .setLineSpacing(blockLineSpacingExtra, lineSpacingMult)
+        .setIncludePad(false)
+        .setMaxLines(Int.MAX_VALUE)
+        .build()
+
+    /** 상자(화면 좌표)를 담을 창의 프레임을 계산해 [BlockItem] 을 만듭니다. */
+    private fun makeBlockItem(
+        block: TranslatedBlock,
+        box: RectF,
+        layout: StaticLayout,
+        strokeLayout: StaticLayout?,
+        padX: Float,
+        padY: Float,
+        backgroundColor: Int,
+        cornerRadiusPx: Float,
+        adaptive: Boolean
+    ): BlockItem {
+        // 카드 모드의 그림자도 창 안에 그려지도록 바깥 여백을 잡습니다.
+        val edgePad = if (adaptive) 1 else blockShadowPadPx
+        val windowLeft = kotlin.math.floor(box.left.toDouble()).toInt() - edgePad
+        val windowTop = kotlin.math.floor(box.top.toDouble()).toInt() - edgePad
+        val windowRight = kotlin.math.ceil(box.right.toDouble()).toInt() + edgePad
+        val windowBottom = kotlin.math.ceil(box.bottom.toDouble()).toInt() + edgePad
+        return BlockItem(
+            box = box,
+            layout = layout,
+            strokeLayout = strokeLayout,
+            padX = padX,
+            padY = padY,
+            backgroundColor = backgroundColor,
+            cornerRadiusPx = cornerRadiusPx,
+            adaptive = adaptive,
+            block = block,
+            windowLeft = windowLeft,
+            windowTop = windowTop,
+            windowWidth = max(1, windowRight - windowLeft),
+            windowHeight = max(1, windowBottom - windowTop)
+        )
+    }
+
+    /**
+     * v1.29: 블록 상자 하나를 그리는 작은 창의 뷰.
+     * 상자 좌표는 화면 좌표이고, 그릴 때 창의 화면상 원점을 빼서 원문 OCR 좌표와 1:1로 맞춥니다.
+     */
+    private class BlockCardView(
+        context: Context,
+        private val onTap: (original: Boolean) -> Unit
+    ) : View(context) {
+        var item: BlockItem? = null
+        var tapEnabled: Boolean = false
         private val origin = IntArray(2)
         private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = BlockOverlayStyle.BACKGROUND
@@ -2094,276 +2318,74 @@ class CaptureService : Service() {
             style = Paint.Style.STROKE
             color = BlockOverlayStyle.BORDER
         }
-        private val cornerPx = context.dp(BlockOverlayStyle.CORNER_DP)
+        private val cardCornerPx = context.dp(BlockOverlayStyle.CORNER_DP)
         private val edgePx = context.dp(BlockOverlayStyle.BORDER_DP)
         private val shadowOffsetPx = context.dp(BlockOverlayStyle.SHADOW_OFFSET_DP)
         private val shadowSpreadPx = context.dp(BlockOverlayStyle.SHADOW_SPREAD_DP)
-        private val minPadX = context.dp(BlockOverlayStyle.MIN_PAD_X_DP)
-        private val minPadY = context.dp(BlockOverlayStyle.MIN_PAD_Y_DP)
-        private val lineSpacingExtra = context.dp(BlockOverlayStyle.LINE_SPACING_EXTRA_DP)
-        private val minBoxWidth = context.dp(BlockOverlayStyle.MIN_BOX_WIDTH_DP)
-        private val eraseMarginPx = context.dp(AdaptiveOverlaySpec.ERASE_MARGIN_DP).toInt()
-        private val minFontPx =
-            max(BlockTextLayout.MIN_FONT_PX, context.dp(BlockOverlayStyle.MIN_FONT_DP))
         private val shadowRect = RectF()
-
-        fun setBlocks(
-            blocks: List<TranslatedBlock>,
-            screenWidth: Int,
-            styleMode: String = OverlayStyleModes.ADAPTIVE
-        ) {
-            items.clear()
-            screenWidthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
-            val widthPx = screenWidthPx
-            val adaptiveMode = OverlayStyleModes.isAdaptive(styleMode)
-            borderPaint.strokeWidth = edgePx
-            for (block in blocks) {
-                val rect = block.rect
-                if (rect.width() <= 0 || rect.height() <= 0) continue
-                if (adaptiveMode) {
-                    addAdaptiveItem(block, blocks, widthPx)
-                } else {
-                    addCardItem(block, widthPx)
-                }
-            }
-            invalidate()
-        }
-
-        /** v1.26까지의 다크 네이비 카드(둥근 모서리 12dp·스카이블루 테두리·그림자). */
-        private fun addCardItem(block: TranslatedBlock, widthPx: Int) {
-            val rect = block.rect
-            val available = (widthPx - rect.left - 4).coerceAtLeast(64)
-            val baseWidth = min(max(rect.width().toFloat(), minBoxWidth), available.toFloat())
-            var plan = BlockTextLayout.plan(
-                textLength = block.translated.length,
-                boxWidthPx = baseWidth.toInt(),
-                boxHeightPx = rect.height(),
-                maxFontPx = rect.height() * 0.82f,
-                minFontPx = minFontPx
-            )
-            // 최소 읽기 여백을 보장하고, 그만큼 좁아진 글자 폭을 다시 계산합니다.
-            val padX = max(plan.padXPx, minPadX)
-            val padY = max(plan.padYPx, minPadY)
-            val boxWidth = min(
-                max(baseWidth, plan.boxWidthPx + (padX - plan.padXPx) * 2f),
-                available.toFloat()
-            )
-            plan = BlockTextLayout.plan(
-                textLength = block.translated.length,
-                boxWidthPx = boxWidth.toInt(),
-                boxHeightPx = rect.height(),
-                maxFontPx = rect.height() * 0.82f,
-                minFontPx = minFontPx
-            )
-            val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
-            // StaticLayout은 넘긴 Paint를 계속 들고 그리므로, 줄마다 새 Paint를 씁니다.
-            val paint = makeTextPaint(BlockOverlayStyle.TEXT, plan.fontPx, bold = true)
-            // v1.28: 추정 maxLines 대신 문장 전체를 레이아웃에 담고 상자 높이를 레이아웃에 맞춥니다.
-            val layout = buildLayout(block.translated, paint, textWidth)
-            val boxHeight = BlockTextLayout.boxHeightFor(
-                layout.height, padY, rect.height().toFloat()
-            )
-            items.add(
-                Item(
-                    box = RectF(
-                        rect.left.toFloat(),
-                        rect.top.toFloat(),
-                        rect.left + boxWidth,
-                        rect.top + boxHeight
-                    ),
-                    layout = layout,
-                    strokeLayout = null,
-                    padX = padX,
-                    padY = padY,
-                    backgroundColor = BlockOverlayStyle.BACKGROUND,
-                    cornerRadiusPx = cornerPx,
-                    adaptive = false
-                )
-            )
-        }
-
-        /**
-         * v1.28: 원본 화면 맞춤 상자.
-         * - 단순·복잡 배경 모두 100% 불투명 배경색으로 원문을 완전히 지웁니다(원문 비침 제거).
-         * - 지우기 여백을 3.75dp로 넓혀 원문 글자 획이 상자 밖으로 삐져나오지 않습니다.
-         * - 글자 크기는 원문 글자 높이의 0.95배에서 시작해, 실제 레이아웃 높이를 재며
-         *   예산(원문 높이 × 3.5) 안에 들어오는 가장 큰 크기로 고릅니다. 최소 크기에서도
-         *   넘치면 상자 높이를 필요한 만큼 늘여 문장이 절대 중간에 잘리지 않습니다.
-         * - 오른쪽 이웃·화면 여백을 침범하지 않는 선에서 상자 폭을 최대 1.3배까지 넓힙니다.
-         */
-        private fun addAdaptiveItem(
-            block: TranslatedBlock,
-            blocks: List<TranslatedBlock>,
-            widthPx: Int
-        ) {
-            val style = block.style ?: AdaptiveOverlayPolicy.fallback()
-            val rect = block.rect
-            val left = max(0, rect.left - eraseMarginPx)
-            val top = max(0, rect.top - eraseMarginPx)
-            val right = min(widthPx, rect.right + eraseMarginPx)
-            val bottom = max(top + 1, rect.bottom + eraseMarginPx)
-            if (right <= left || bottom <= top) return
-            val baseWidth = right - left
-            val baseHeight = bottom - top
-            val padX = context.dp(style.padXDp)
-            val padY = context.dp(style.padYDp)
-            val maxFontPx = max(
-                rect.height() * AdaptiveOverlaySpec.MAX_FONT_HEIGHT_RATIO, minFontPx
-            )
-            val edgeMarginPx = context.dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP).toInt()
-            val neighborGapPx = context.dp(AdaptiveOverlaySpec.NEIGHBOR_GAP_DP).toInt()
-            val availableWidth = BlockTextLayout.availableWidthPx(
-                baseWidthPx = baseWidth,
-                leftPx = left,
-                screenWidthPx = widthPx,
-                rightEdgeMarginPx = edgeMarginPx,
-                nextBlockLeftPx = rightNeighborLeft(block, blocks),
-                neighborGapPx = neighborGapPx
-            )
-            // 번역문이 한 줄로 원문 폭보다 길 때만, 이웃·화면 여백 안에서 폭을 조금 넓힙니다.
-            val probePaint = makeTextPaint(style.textColor, maxFontPx, bold = true)
-            val naturalWidth =
-                ceil(probePaint.measureText(block.translated)).toInt() + ceil(padX * 2f).toInt()
-            val boxWidth = min(
-                availableWidth.toFloat(),
-                max(baseWidth.toFloat(), naturalWidth.toFloat())
-            ).coerceAtLeast(16f)
-            val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
-            val budgetHeight = baseHeight * AdaptiveOverlaySpec.MAX_BOX_GROWTH
-            val fontPx = BlockTextLayout.fitFontPx(
-                maxFontPx = maxFontPx,
-                minFontPx = minFontPx,
-                budgetHeightPx = budgetHeight
-            ) { candidateFont ->
-                val probe = makeTextPaint(style.textColor, candidateFont, bold = true)
-                buildLayout(
-                    block.translated, probe, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
-                ).height + padY * 2f
-            }
-            val fillPaint = makeTextPaint(style.textColor, fontPx, bold = true)
-            val layout = buildLayout(
-                block.translated, fillPaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
-            )
-            val strokeLayout = if (style.busy && style.strokeWidthDp > 0f) {
-                val strokePaint = makeTextPaint(style.strokeColor, fontPx, bold = true).apply {
-                    this.style = Paint.Style.STROKE
-                    strokeWidth = context.dp(style.strokeWidthDp)
-                    strokeJoin = Paint.Join.ROUND
-                }
-                buildLayout(
-                    block.translated, strokePaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT
-                )
-            } else {
-                null
-            }
-            // 예산을 넘더라도 문장 전체가 들어가는 높이로 늘입니다(잘림 없음).
-            val boxHeight = BlockTextLayout.boxHeightFor(
-                layout.height, padY, baseHeight.toFloat()
-            )
-            items.add(
-                Item(
-                    box = RectF(
-                        left.toFloat(),
-                        top.toFloat(),
-                        left + boxWidth,
-                        top + boxHeight
-                    ),
-                    layout = layout,
-                    strokeLayout = strokeLayout,
-                    padX = padX,
-                    padY = padY,
-                    // v1.28: 어떤 스타일이든 원문이 비치지 않도록 알파를 100%로 보장합니다.
-                    backgroundColor = style.backgroundColor or 0xFF000000.toInt(),
-                    cornerRadiusPx = context.dp(style.cornerDp),
-                    adaptive = true
-                )
-            )
-        }
-
-        /** 세로로 겹치는 오른쪽 이웃 블록 중 가장 가까운 왼쪽 좌표(없으면 null). */
-        private fun rightNeighborLeft(
-            block: TranslatedBlock,
-            blocks: List<TranslatedBlock>
-        ): Int? {
-            val rect = block.rect
-            var nearest: Int? = null
-            for (other in blocks) {
-                if (other === block) continue
-                val o = other.rect
-                if (o.left < rect.right - 1) continue
-                if (o.bottom <= rect.top - eraseMarginPx || o.top >= rect.bottom + eraseMarginPx) {
-                    continue
-                }
-                val current = nearest
-                if (current == null || o.left < current) nearest = o.left
-            }
-            return nearest
-        }
-
-        private fun makeTextPaint(color: Int, textSizePx: Float, bold: Boolean): TextPaint =
-            TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = color
-                isSubpixelText = true
-                if (bold) isFakeBoldText = true
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                textSize = textSizePx
-            }
-
-        /**
-         * v1.28: maxLines 제한과 말줄임(…)을 없앴습니다. 문장 전체가 레이아웃에 들어가고,
-         * 상자 높이는 호출 쪽이 [BlockTextLayout.boxHeightFor]로 레이아웃 전체 높이에 맞춥니다.
-         */
-        private fun buildLayout(
-            text: String,
-            paint: TextPaint,
-            textWidth: Int,
-            lineSpacingMult: Float = BlockOverlayStyle.LINE_SPACING_MULT
-        ): StaticLayout = StaticLayout.Builder
-            .obtain(text, 0, text.length, paint, textWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(lineSpacingExtra, lineSpacingMult)
-            .setIncludePad(false)
-            .setMaxLines(Int.MAX_VALUE)
-            .build()
-
-        /** 그려진 번역 상자들의 화면 좌표 사각형(화면 변화 감시에서 가릴 칸을 계산할 때 씁니다). */
-        fun screenRects(): List<MotionRect> = items.map { item ->
-            val box = item.box
-            MotionRect(
-                kotlin.math.floor(box.left.toDouble()).toInt(),
-                kotlin.math.floor(box.top.toDouble()).toInt(),
-                kotlin.math.ceil(box.right.toDouble()).toInt(),
-                kotlin.math.ceil(box.bottom.toDouble()).toInt()
-            )
-        }
+        private var downAt = 0L
+        private var downX = 0f
+        private var downY = 0f
+        private var dragging = false
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            // 어떤 기기에서 창 자체가 상태바 인셋만큼 내려가 있더라도, 실제 화면 좌표
-            // (원문 OCR 좌표)와 1:1로 맞도록 창의 화면상 원점을 빼고 그립니다.
+            val current = item ?: return
+            // 어떤 기기에서 창이 상태바 인셋만큼 밀려 있더라도 실제 화면 좌표(원문 OCR 좌표)와
+            // 1:1로 맞도록 창의 화면상 원점을 빼고 그립니다.
             getLocationOnScreen(origin)
             canvas.save()
             canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
-            for (item in items) {
-                if (item.adaptive) {
-                    // v1.27: 테두리·그림자 없이 원본 배경색으로 깔끔하게 덮습니다.
-                    boxPaint.color = item.backgroundColor
-                    canvas.drawRoundRect(
-                        item.box, item.cornerRadiusPx, item.cornerRadiusPx, boxPaint
-                    )
-                } else {
-                    drawSoftShadow(canvas, item.box)
-                    boxPaint.color = BlockOverlayStyle.BACKGROUND
-                    canvas.drawRoundRect(item.box, cornerPx, cornerPx, boxPaint)
-                    canvas.drawRoundRect(item.box, cornerPx, cornerPx, borderPaint)
-                }
-                canvas.save()
-                canvas.translate(item.box.left + item.padX, item.box.top + item.padY)
-                item.strokeLayout?.draw(canvas)
-                item.layout.draw(canvas)
-                canvas.restore()
+            if (current.adaptive) {
+                // v1.27: 테두리·그림자 없이 원본 배경색으로 깔끔하게 덮습니다.
+                boxPaint.color = current.backgroundColor
+                canvas.drawRoundRect(
+                    current.box, current.cornerRadiusPx, current.cornerRadiusPx, boxPaint
+                )
+            } else {
+                drawSoftShadow(canvas, current.box)
+                boxPaint.color = BlockOverlayStyle.BACKGROUND
+                canvas.drawRoundRect(current.box, cardCornerPx, cardCornerPx, boxPaint)
+                borderPaint.strokeWidth = edgePx
+                canvas.drawRoundRect(current.box, cardCornerPx, cardCornerPx, borderPaint)
             }
+            canvas.save()
+            canvas.translate(current.box.left + current.padX, current.box.top + current.padY)
+            current.strokeLayout?.draw(canvas)
+            current.layout.draw(canvas)
             canvas.restore()
+            canvas.restore()
+        }
+
+        /**
+         * v1.26의 '카드 탭 복사'를 v1.29 블록 창이 직접 받습니다.
+         * 한 번 탭 = 번역문 복사, 길게 누르기 = 원문 복사. 꺼져 있으면 터치를 소비하지 않습니다.
+         */
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!tapEnabled) return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downAt = SystemClock.uptimeMillis()
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && BlockTapSpec.moved(downX, downY, event.rawX, event.rawY)) {
+                        dragging = true
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragging && !BlockTapSpec.moved(downX, downY, event.rawX, event.rawY)) {
+                        onTap(BlockTapSpec.isLongPress(downAt, SystemClock.uptimeMillis()))
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> return true
+            }
+            return super.onTouchEvent(event)
         }
 
         /**
@@ -2380,10 +2402,103 @@ class CaptureService : Service() {
                 shadowRect.inset(-grow, -grow)
                 shadowRect.offset(0f, shadowOffsetPx * (1f + layer * 0.2f))
                 shadowPaint.color = rgb or ((baseAlpha / (layer + 1)) shl 24)
-                val radius = cornerPx + grow
+                val radius = cardCornerPx + grow
                 canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
             }
         }
+    }
+
+    /** v1.29: 블록 하나를 담을 작은 SAW 창의 LayoutParams. */
+    private fun blockWindowParams(
+        left: Int,
+        top: Int,
+        width: Int,
+        height: Int
+    ): WindowManager.LayoutParams {
+        val type = if (Build.VERSION.SDK_INT >= 26) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        // v1.29: FLAG_NOT_TOUCHABLE 을 붙이지 않습니다. 이 플래그와 alpha > 0.8 이면
+        // Android 12+ DisplayPolicy 가 창 alpha 를 0.8(maximumObscuringOpacityForTouch)로
+        // 깎아 원문이 20% 비쳐 보입니다(b/218777508). 대신 창 프레임을 블록 상자 크기로
+        // 작게 잡고 FLAG_NOT_TOUCH_MODAL 을 줍니다 — 상자 밖 터치는 아래 앱으로 그대로 통과하고,
+        // 상자 안 터치는 이 창이 받습니다(탭=복사).
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        return WindowManager.LayoutParams(
+            width, height, type, flags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = left
+            y = top
+            alpha = 1.0f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                fitInsetsSides = 0
+            }
+        }
+    }
+
+    /** 지금 떠 있는 번역 창들의 화면 사각형(화면 변화 감시에서 가릴 칸 계산용). */
+    private fun blockScreenRects(): List<MotionRect> = blockWindows.map { it.screenRect }
+
+    private fun blockSignature(items: List<BlockItem>, styleMode: String): Long {
+        var hash = styleMode.hashCode().toLong()
+        for (item in items) {
+            hash = hash * 31 + item.windowLeft
+            hash = hash * 31 + item.windowTop
+            hash = hash * 31 + item.windowWidth
+            hash = hash * 31 + item.windowHeight
+            hash = hash * 31 + item.block.translated.hashCode()
+            hash = hash * 31 + item.backgroundColor
+            hash = hash * 31 + item.block.style.hashCode()
+        }
+        return hash
+    }
+
+    private fun rebuildBlockWindows(items: List<BlockItem>) {
+        clearBlockWindows()
+        for (item in items) {
+            val view = BlockCardView(this) { original ->
+                copyBlock(item.block, original = original, total = lastBlocks.size)
+            }
+            view.item = item
+            view.tapEnabled = cardTapEnabled
+            val params = blockWindowParams(
+                item.windowLeft, item.windowTop, item.windowWidth, item.windowHeight
+            )
+            val added = runCatching { windowManager.addView(view, params) }.isSuccess
+            if (added) {
+                blockWindows.add(
+                    BlockWindow(
+                        view, params,
+                        MotionRect(
+                            item.windowLeft, item.windowTop,
+                            item.windowLeft + item.windowWidth,
+                            item.windowTop + item.windowHeight
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    private fun clearBlockWindows() {
+        for (window in blockWindows) removeOverlay(window.view)
+        blockWindows.clear()
+    }
+
+    /** v1.29: '카드 복사' 설정을 바꾸면 지금 떠 있는 블록 창들의 탭 처리를 갱신합니다. */
+    private fun refreshBlockTapEnabled() {
+        for (window in blockWindows) window.view.tapEnabled = cardTapEnabled
     }
 
     // ------------------------------------------------------- result panel
@@ -2512,19 +2627,19 @@ class CaptureService : Service() {
         mainHandler.removeCallbacks(bubbleTapRunnable)
         pinned = false
         hideHistoryPanel()
-        clearCardTouchLayers()
+        clearBlockWindows()
+        blockOverlaySignature = 0
         persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         hideStatus()
         removeMenu()
-        listOf(floatButton, regionView, resultView, blockOverlay, statusView).forEach { view ->
+        listOf(floatButton, regionView, resultView, statusView).forEach { view ->
             removeOverlay(view)
         }
         floatButton = null
         menuView = null
         regionView = null
         resultView = null
-        blockOverlay = null
         statusView = null
         capturing = false
         blockAnchorGrid = null
@@ -2550,19 +2665,19 @@ class CaptureService : Service() {
         bubbleTaps.cancel()
         mainHandler.removeCallbacks(bubbleTapRunnable)
         hideHistoryPanel()
-        clearCardTouchLayers()
+        clearBlockWindows()
+        blockOverlaySignature = 0
         persistCache()
         mainHandler.removeCallbacksAndMessages(null)
         releaseScreenRefresh()
         releaseDisplay()
-        listOf(floatButton, menuView, regionView, resultView, blockOverlay, statusView).forEach { view ->
+        listOf(floatButton, menuView, regionView, resultView, statusView).forEach { view ->
             removeOverlay(view)
         }
         floatButton = null
         menuView = null
         regionView = null
         resultView = null
-        blockOverlay = null
         statusView = null
         runCatching { ProjectionHolder.projection?.stop() }
         ProjectionHolder.projection = null
