@@ -1,29 +1,33 @@
 package com.dsa.test02
 
 /**
- * v1.34: 동영상 재생 중 화면·자막을 일정 주기로 자동 번역하는 모드의 순수 규칙.
+ * 동영상 재생 중 화면·자막을 일정 주기로 자동 번역하는 모드의 순수 규칙(v1.34 → v1.35 속도 개선).
  *
  * 동작 요약:
  * - 동영상 자동 모드를 켜면 [INTERVAL_MS] 마다 화면 한 장을 읽어 OCR(영·중·일 자동 감지) 후,
  *   읽은 글자가 직전에 번역한 자막과 **같으면** 다시 번역하지 않습니다([normalizeText], [signature]).
- * - 기본 영역은 `전체 화면`(동영상 속 간판·자막 모두)이고, 원하면 `하단 자막 영역`(화면 아래 42%)만
- *   읽어 더 가볍고 빠르게 할 수 있습니다([cropRect]).
+ * - v1.35: 기본 영역을 `하단 자막 영역`(화면 아래 42%)으로 두어 OCR 픽셀량을 절반 이하로 줄입니다.
+ *   동영상 속 간판·메시지까지 읽고 싶으면 설정에서 `전체 화면`을 고를 수 있습니다([cropRect]).
+ * - v1.35: 폴링 주기를 700ms → [INTERVAL_MS](300ms)로 줄이고, 매 주기 OCR 전에
+ *   자막 영역의 초경량 밝기 변화를 먼저 봅니다([SubtitleChangeDetector]).
+ * - v1.35: 동영상 OCR은 한국어 인식기를 빼고 중국어·일본어·라틴 3종만 쓰며,
+ *   직전에 성공한 인식기 하나만 먼저 돌리는 Sticky 전략([StickyOcrPolicy])을 씁니다.
  * - 새 자막이 들어오면 세대 번호([VideoSubtitleTracker.lastGeneration])가 올라가고,
  *   늦게 끝난 옛 자막 번역은 서비스가 세대 비교로 버립니다.
  * - 자막이 사라진 화면이 [EMPTY_CLEAR_FRAMES] 번 이어지면 오버레이를 지웁니다([VideoSubtitleTracker.onOcr]).
  *
- * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest])로 검증합니다.
+ * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest], [V135LogicTest])로 검증합니다.
  */
 object VideoAutoPolicy {
     const val AREA_FULL = "full"
     const val AREA_SUBTITLE = "subtitle"
     val areaModes: List<String> = listOf(AREA_FULL, AREA_SUBTITLE)
 
-    /** 기본 영역: 전체 화면(동영상 속 화면 글자와 자막을 모두 놓치지 않도록). */
-    const val DEFAULT_AREA = AREA_FULL
+    /** v1.35 기본 영역: 하단 자막 영역(화면 아래 42%). OCR 픽셀량을 절반 이하로 줄여 반응이 빠릅니다. */
+    const val DEFAULT_AREA = AREA_SUBTITLE
 
-    /** 자동 캡처 주기(ms). */
-    const val INTERVAL_MS = 700L
+    /** v1.35 자동 캡처 주기(ms). v1.34의 700ms에서 300ms로 단축합니다. */
+    const val INTERVAL_MS = 300L
 
     /** 하단 자막 영역의 높이 비율(화면 아래쪽 42%). */
     const val SUBTITLE_BOTTOM_RATIO = 0.42f
@@ -37,10 +41,25 @@ object VideoAutoPolicy {
     /** OCR 콜백이 끝내 오지 않을 때 동영상 주기를 풀어 주는 제한(ms). */
     const val OCR_TIMEOUT_MS = 8_000L
 
+    /**
+     * v1.35: 동영상 자막 OCR에 쓰는 인식기 3종(한국어 인식기는 제외 — 영상 자막은 영·중·일).
+     */
+    val VIDEO_OCR_KINDS: List<LanguageCatalog.OcrKind> = listOf(
+        LanguageCatalog.OcrKind.CHINESE,
+        LanguageCatalog.OcrKind.JAPANESE,
+        LanguageCatalog.OcrKind.LATIN
+    )
+
+    /** v1.35: Sticky 인식기가 이 횟수만큼 연달아 성공하면 다음 회차는 3종 모두 확인합니다. */
+    const val STICKY_PROBE_EVERY = 6
+
+    /** 저장값이 없거나 알 수 없는 값이면 v1.35 기본값(하단 자막 영역)으로 읽습니다. */
     fun normalizeArea(mode: String?): String {
         val value = mode?.trim()?.lowercase()
-        return if (value == AREA_SUBTITLE) AREA_SUBTITLE else AREA_FULL
+        return if (value == AREA_FULL) AREA_FULL else DEFAULT_AREA
     }
+
+    fun areaOrDefault(mode: String?): String = normalizeArea(mode)
 
     /** 화면 좌표 상자(Android Rect 없이 계산하기 위한 값). */
     data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -97,11 +116,14 @@ object VideoAutoPolicy {
      */
     fun framePolicy(): FrameCapturePolicy = FrameCapturePolicy(
         attempts = 2,
-        firstTimeoutMs = 260L,
-        freshReaderTimeoutMs = 900L,
-        retryTimeoutMs = 220L,
+        // v1.35: 동영상은 프레임이 계속 흐르므로 대기·재시도 제한을 더 짧게 잡습니다.
+        firstTimeoutMs = 160L,
+        freshReaderTimeoutMs = 600L,
+        retryTimeoutMs = 120L,
         maxAcquireRetries = 2,
-        acquireRetryDelayMs = 15L
+        acquireRetryDelayMs = 8L,
+        // 재생 중 동영상은 다음 프레임이 곧 오므로 1×1 리프레시 창은 40ms 뒤에만 붙입니다.
+        refreshDelayMs = 40L
     )
 }
 

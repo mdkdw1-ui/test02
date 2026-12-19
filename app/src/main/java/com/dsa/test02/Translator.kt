@@ -76,6 +76,14 @@ object Translator {
             )
         }
 
+    private fun recognizerFor(kind: LanguageCatalog.OcrKind): TextRecognizer? = when (kind) {
+        LanguageCatalog.OcrKind.CHINESE -> chineseRecognizer
+        LanguageCatalog.OcrKind.JAPANESE -> japaneseRecognizer
+        LanguageCatalog.OcrKind.KOREAN -> koreanRecognizer
+        LanguageCatalog.OcrKind.LATIN -> latinRecognizer
+        else -> null
+    }
+
     @Volatile
     private var preloaded = false
 
@@ -143,6 +151,161 @@ object Translator {
             recognizeAuto(candidates, autoKinds, image, targetLang) { lines -> finish(lines) }
         } else {
             tryRecognize(candidates, 0, image) { text -> finish(toLines(text)) }
+        }
+    }
+
+    // ---------------------------------------------------- v1.35 동영상 자막 OCR
+
+    /** 인식기 종류를 함께 들고 다니는 OCR 줄(Sticky 선택용). */
+    internal data class KindLine(val line: RawLine, val kind: LanguageCatalog.OcrKind)
+
+    /**
+     * v1.35: 지정한 종류의 인식기들만 병렬로 돌려 RawLine 후보를 모읍니다.
+     * 모두 끝나면 한 번 부릅니다(실패한 인식기는 빈 결과로 셉니다).
+     */
+    private fun recognizeKinds(
+        kinds: List<LanguageCatalog.OcrKind>,
+        image: InputImage,
+        onDone: (List<KindLine>) -> Unit
+    ) {
+        val active = kinds.mapNotNull { kind -> recognizerFor(kind)?.let { kind to it } }
+        if (active.isEmpty()) {
+            onDone(emptyList())
+            return
+        }
+        val total = active.size
+        val texts = arrayOfNulls<Text>(total)
+        val remaining = AtomicInteger(total)
+        fun finish() {
+            if (remaining.decrementAndGet() != 0) return
+            val out = ArrayList<KindLine>()
+            for (i in 0 until total) {
+                val kind = active[i].first
+                for (line in toLines(texts[i])) out.add(KindLine(line, kind))
+            }
+            onDone(out)
+        }
+        for (i in 0 until total) {
+            var settled = false
+            val task = runCatching { active[i].second.process(image) }.getOrNull()
+            if (task == null) {
+                finish()
+                continue
+            }
+            task.addOnSuccessListener { text ->
+                if (!settled) {
+                    settled = true
+                    texts[i] = text
+                    finish()
+                }
+            }.addOnFailureListener {
+                if (!settled) {
+                    settled = true
+                    finish()
+                }
+            }
+        }
+    }
+
+    /** 인식기 종류가 붙은 후보들을 [AutoOcrPolicy.selectDetailed]로 고릅니다. */
+    private fun selectKindLines(
+        kindLines: List<KindLine>,
+        targetLang: String
+    ): Pair<List<KindLine>, AutoOcrPolicy.Selection> {
+        val candidates = kindLines.mapIndexed { index, kl ->
+            AutoOcrPolicy.Candidate(
+                id = index,
+                text = kl.line.text,
+                left = kl.line.rect.left,
+                top = kl.line.rect.top,
+                right = kl.line.rect.right,
+                bottom = kl.line.rect.bottom,
+                kind = kl.kind
+            )
+        }
+        val selection = AutoOcrPolicy.selectDetailed(candidates, targetLang)
+        val picked = selection.lines.mapNotNull { kindLines.getOrNull(it.id) }
+        return picked to selection
+    }
+
+    /**
+     * v1.35: 동영상 자막 모드 전용 OCR.
+     *
+     * - 한국어 인식기는 빼고 영·중·일 3종만 씁니다([StickyOcrPolicy.kinds]).
+     * - [StickyOcrPolicy]가 직전 성공 인식기 하나만 먼저 돌리라고 하면 그 하나만 돌리고,
+     *   결과가 자막으로 받아들여지면(빈 결과가 아니고 글자 종류가 맞음) 다른 인식기 없이 바로 돌려줍니다.
+     *   아니면 나머지 2종을 병렬 폴백으로 돌려 합쳐 고릅니다.
+     * - 프로브 회차에는 3종을 모두 병렬로 돌립니다.
+     * - [OcrInputPolicy.targetVideo]로 픽셀 수를 제한해 큰 화면에서도 인식 시간을 줄입니다.
+     */
+    fun recognizeVideoLines(
+        bitmap: Bitmap,
+        targetLang: String,
+        sticky: StickyOcrPolicy,
+        areaMode: String = VideoAutoPolicy.AREA_SUBTITLE,
+        onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit
+    ) {
+        val started = SystemClock.elapsedRealtime()
+        val plan = OcrInputPolicy.targetVideo(bitmap.width, bitmap.height, areaMode)
+        val input = if (plan.isScaled) {
+            Bitmap.createScaledBitmap(bitmap, plan.width, plan.height, true)
+        } else {
+            bitmap
+        }
+        val image = InputImage.fromBitmap(input, 0)
+        fun finish(picked: List<KindLine>) {
+            if (input !== bitmap) input.recycle()
+            val lines = picked.map { it.line }
+            val mapped = if (plan.isScaled) {
+                fun scaleRect(rect: Rect) = Rect(
+                    (rect.left * plan.scaleX).toInt(),
+                    (rect.top * plan.scaleY).toInt(),
+                    (rect.right * plan.scaleX).toInt(),
+                    (rect.bottom * plan.scaleY).toInt()
+                )
+                lines.map { line ->
+                    RawLine(
+                        line.text,
+                        scaleRect(line.rect),
+                        line.style,
+                        line.sourceRects.map { scaleRect(it) }
+                    )
+                }
+            } else {
+                lines
+            }
+            onDone(mapped, SystemClock.elapsedRealtime() - started)
+        }
+        fun probeAll() {
+            recognizeKinds(sticky.kinds, image) { flat ->
+                val (picked, selection) = selectKindLines(flat, targetLang)
+                sticky.onSelected(selection.winnerKind, selection.kindsPresent)
+                finish(picked)
+            }
+        }
+        when (sticky.beginRun()) {
+            StickyOcrPolicy.Step.PROBE_ALL -> probeAll()
+            StickyOcrPolicy.Step.STICKY_FIRST -> {
+                val primary = sticky.stickyKind
+                if (primary == null) {
+                    probeAll()
+                } else {
+                    recognizeKinds(listOf(primary), image) { primaryFlat ->
+                        val primaryTexts = primaryFlat.map { it.line.text }
+                        if (sticky.acceptsPrimary(primary, primaryTexts)) {
+                            val (primaryPicked, _) = selectKindLines(primaryFlat, targetLang)
+                            sticky.onStickyAccepted(primary)
+                            finish(primaryPicked)
+                        } else {
+                            recognizeKinds(sticky.fallbackKinds(), image) { otherFlat ->
+                                val (picked, selection) = selectKindLines(primaryFlat + otherFlat, targetLang)
+                                sticky.onSelected(selection.winnerKind, selection.kindsPresent)
+                                finish(picked)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

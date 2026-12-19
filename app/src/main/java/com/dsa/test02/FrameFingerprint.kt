@@ -24,21 +24,7 @@ object FrameFingerprint {
         require(width > 0 && height > 0) { "width/height must be positive" }
         require(argb.size >= width * height) { "pixel buffer is smaller than width*height" }
 
-        val cells = IntArray(GRID_WIDTH * GRID_HEIGHT)
-        val counts = IntArray(GRID_WIDTH * GRID_HEIGHT)
-        for (y in 0 until height) {
-            val gy = (y * GRID_HEIGHT) / height
-            val rowBase = y * width
-            for (x in 0 until width) {
-                val gx = (x * GRID_WIDTH) / width
-                val idx = gy * GRID_WIDTH + gx
-                cells[idx] += luminance(argb[rowBase + x])
-                counts[idx]++
-            }
-        }
-        for (i in cells.indices) {
-            if (counts[i] > 0) cells[i] /= counts[i]
-        }
+        val cells = cellAveragesArgb(argb, width, height, GRID_WIDTH, GRID_HEIGHT)
 
         var hash = 0L
         for (y in 0 until GRID_HEIGHT) {
@@ -49,6 +35,55 @@ object FrameFingerprint {
             }
         }
         return hash
+    }
+
+    /** ARGB 픽셀 배열을 [cols]×[rows] 셀 평균 밝기로 접습니다. */
+    fun cellAveragesArgb(argb: IntArray, width: Int, height: Int, cols: Int, rows: Int): IntArray {
+        require(width > 0 && height > 0) { "width/height must be positive" }
+        require(cols > 0 && rows > 0) { "cols/rows must be positive" }
+        require(argb.size >= width * height) { "pixel buffer is smaller than width*height" }
+        val sums = IntArray(cols * rows)
+        val counts = IntArray(cols * rows)
+        for (y in 0 until height) {
+            val gy = (y * rows) / height
+            val rowBase = y * width
+            for (x in 0 until width) {
+                val gx = (x * cols) / width
+                val idx = gy * cols + gx
+                sums[idx] += luminance(argb[rowBase + x])
+                counts[idx]++
+            }
+        }
+        for (i in sums.indices) {
+            if (counts[i] > 0) sums[i] /= counts[i]
+        }
+        return sums
+    }
+
+    /**
+     * v1.35: 이미 밝기(0~255)로 뽑아 둔 표본 배열을 [cols]×[rows] 셀 평균으로 접습니다.
+     * 동영상 자막 영역 변화 감지([SubtitleChangeDetector])가 프레임에서 드물게 읽은 표본으로 씁니다.
+     */
+    fun cellAverages(luminance: IntArray, width: Int, height: Int, cols: Int, rows: Int): IntArray {
+        require(width > 0 && height > 0) { "width/height must be positive" }
+        require(cols > 0 && rows > 0) { "cols/rows must be positive" }
+        require(luminance.size >= width * height) { "sample buffer is smaller than width*height" }
+        val sums = IntArray(cols * rows)
+        val counts = IntArray(cols * rows)
+        for (y in 0 until height) {
+            val gy = minOf(rows - 1, (y * rows) / height)
+            val rowBase = y * width
+            for (x in 0 until width) {
+                val gx = minOf(cols - 1, (x * cols) / width)
+                val idx = gy * cols + gx
+                sums[idx] += luminance[rowBase + x]
+                counts[idx]++
+            }
+        }
+        for (i in sums.indices) {
+            if (counts[i] > 0) sums[i] /= counts[i]
+        }
+        return sums
     }
 
     fun hammingDistance(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)

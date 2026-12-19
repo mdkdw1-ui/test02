@@ -253,17 +253,22 @@ object SettingsPalette {
 }
 
 /**
- * v1.34: 동영상 자동 번역 모드의 설정 화면·플로팅 메뉴 문구와 기본값.
+ * v1.34 → v1.35: 동영상 자동 번역 모드의 설정 화면·플로팅 메뉴 문구와 기본값.
  *
  * - 플로팅 메뉴의 한 줄 토글과 설정 화면 체크박스가 같은 SharedPreferences 키([KEY_VIDEO_AUTO])를 씁니다.
- * - 영역은 [DEFAULT_AREA](전체 화면)가 기본이고, 원하면 하단 자막 영역(화면 아래 42%)으로 좁힙니다.
+ * - v1.35: 기본 영역은 [DEFAULT_AREA] = 하단 자막 영역(화면 아래 42%)입니다.
+ *   v1.34에서 저장해 둔 `video_area`(= 전체 화면) 값은 쓰지 않고 새 키 [KEY_VIDEO_AREA_V135]부터 읽습니다.
+ *   그래서 설정을 직접 바꾸지 않은 기존 사용자도 자막 영역 기본값(빠른 모드)을 바로 씁니다.
  */
 object VideoModeSetting {
     const val KEY_VIDEO_AUTO = "video_auto"
     const val KEY_VIDEO_AREA = "video_area"
 
+    /** v1.35: 영역 설정 새 키(기본값 하단 자막). 설정 화면에서 전체 화면을 고르면 이 키에 저장됩니다. */
+    const val KEY_VIDEO_AREA_V135 = "video_area_v135"
+
     const val TITLE = "동영상 자동 번역"
-    const val SUBTITLE = "동영상을 보는 동안 0.7초마다 화면을 읽어 영·중·일 자막과 화면 글자를 자동으로 번역합니다."
+    const val SUBTITLE = "동영상을 보는 동안 0.3초마다 자막 영역을 바뀐 만큼만 읽어 영·중·일 자막을 자동으로 번역합니다."
     const val ENABLE_LABEL = "동영상 자동 번역 켜기 (영·중·일 자동 감지)"
     const val AREA_TITLE = "읽을 영역"
 
@@ -278,11 +283,11 @@ object VideoModeSetting {
     const val ON_LABEL = "켜짐"
     const val OFF_LABEL = "꺼짐"
 
-    const val START_MESSAGE = "영상 자동 번역 켜짐 · 영/중/일 감지 · 0.7초마다"
+    const val START_MESSAGE = "영상 자동 번역 켜짐 · 영/중/일 감지 · 0.3초마다"
     const val STOP_MESSAGE = "영상 자동 번역 꺼짐"
 
     const val AREA_FULL_LABEL = "전체 화면 (화면 글자 + 자막)"
-    const val AREA_SUBTITLE_LABEL = "하단 자막 영역 (화면 아래 42%)"
+    const val AREA_SUBTITLE_LABEL = "하단 자막 영역 (화면 아래 42% · 기본)"
 
     val areaModes: List<String> = VideoAutoPolicy.areaModes
 
@@ -298,9 +303,10 @@ object VideoModeSetting {
 
     fun areaDescription(mode: String): String = when (normalizeArea(mode)) {
         VideoAutoPolicy.AREA_SUBTITLE ->
-            "화면 아래 42%만 읽어 자막 번역이 더 빠르고 가볍습니다. 위쪽에 뜨는 화면 글자는 읽지 않습니다."
+            "화면 아래 42%의 자막 영역만 읽고, 바뀐 프레임만 OCR해 번역이 빠릅니다(기본). " +
+                "동영상 속 간판·메시지 같은 화면 글자까지 번역하려면 읽을 영역에서 전체 화면을 고르세요."
         else ->
-            "화면 전체를 읽어 동영상 속 간판·메시지 같은 화면 글자와 자막을 모두 번역합니다(기본)."
+            "화면 전체를 읽어 동영상 속 간판·메시지 같은 화면 글자와 자막을 모두 번역합니다(자막 영역보다 느립니다)."
     }
 
     fun toggleTrailing(running: Boolean): String = if (running) ON_LABEL else OFF_LABEL

@@ -193,6 +193,12 @@ class CaptureService : Service() {
     private var videoWaiter: FrameWaiter? = null
     private val videoTracker = VideoSubtitleTracker()
 
+    /** v1.35: 동영상 OCR의 Sticky(직전 성공 인식기 우선) 상태. */
+    private val videoSticky = StickyOcrPolicy()
+
+    /** v1.35: 자막 영역 초경량 밝기 변화 감지 상태(안 바뀐 프레임은 비트맵·OCR 생략). */
+    private val videoDelta = SubtitleChangeDetector()
+
     /** v1.34: 새 자막마다 세대를 올려 옛 자막의 늦은 번역 결과가 화면을 덮지 않게 합니다. */
     private val videoGate = RequestGate()
 
@@ -371,16 +377,22 @@ class CaptureService : Service() {
     }
 
     private fun loadVideoArea(): String = VideoAutoPolicy.normalizeArea(
-        videoPrefs().getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+        videoPrefs().getString(VideoModeSetting.KEY_VIDEO_AREA_V135, VideoAutoPolicy.DEFAULT_AREA)
     )
 
     /** 설정 화면에서 바꾼 동영상 모드·영역 설정을 서비스에 반영합니다. */
     private fun syncVideoFromPrefs() {
         val prefs = videoPrefs()
         val wanted = prefs.getBoolean(VideoModeSetting.KEY_VIDEO_AUTO, false)
-        videoArea = VideoAutoPolicy.normalizeArea(
-            prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+        val wantedArea = VideoAutoPolicy.normalizeArea(
+            prefs.getString(VideoModeSetting.KEY_VIDEO_AREA_V135, VideoAutoPolicy.DEFAULT_AREA)
         )
+        if (wantedArea != videoArea) {
+            // v1.35: 설정 화면에서 읽을 영역을 바꾸면 비교 기준과 Sticky 상태를 새로 시작합니다.
+            videoArea = wantedArea
+            videoDelta.reset()
+            videoSticky.reset()
+        }
         if (wanted && ProjectionHolder.projection != null) {
             if (!videoAuto) startVideoMode(announce = false)
         } else if (!wanted && videoAuto) {
@@ -400,6 +412,8 @@ class CaptureService : Service() {
         videoOcrBusy = false
         videoFrameHidden = false
         videoTracker.reset()
+        videoSticky.reset()
+        videoDelta.reset()
         videoGate.cancel()
         lastVideoBlocks = emptyList()
         saveVideoPref(true)
@@ -429,6 +443,8 @@ class CaptureService : Service() {
         mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
         cancelVideoWaiter()
         videoTracker.reset()
+        videoSticky.reset()
+        videoDelta.reset()
         lastVideoBlocks = emptyList()
         // 끄면 번역 상자·상태를 즉시 정리합니다.
         clearBlocks()
@@ -457,6 +473,8 @@ class CaptureService : Service() {
         videoSession++
         cancelVideoWaiter()
         videoOcrBusy = false
+        // 수동 캡처 뒤 돌아오면 첫 프레임은 화면 비교 없이 바로 OCR합니다.
+        videoDelta.reset()
     }
 
     /** 한 주기: 오버레이를 잠깐 숨기고 프레임 한 장을 기다립니다(프레임은 16~50ms 안에 옵니다). */
@@ -474,7 +492,13 @@ class CaptureService : Service() {
         if (videoWaiter != null) return
         videoOcrBusy = true
         val session = videoSession
-        videoArea = loadVideoArea()
+        val loadedArea = loadVideoArea()
+        // v1.35: 읽을 영역이 바뀌면(자막 영역 ↔ 전체 화면) 비교 기준과 Sticky 상태를 새로 시작합니다.
+        if (loadedArea != videoArea) {
+            videoArea = loadedArea
+            videoDelta.reset()
+            videoSticky.reset()
+        }
         mainHandler.post {
             if (!videoAuto || exiting || session != videoSession) {
                 videoOcrBusy = false
@@ -506,12 +530,14 @@ class CaptureService : Service() {
     /**
      * 프레임을 읽기 직전 우리 오버레이(버블·번역 상자·상태 필·메뉴)를 잠깐 뗍니다.
      * 마지막 번역([lastVideoBlocks])은 메모리에 그대로 두어 프레임을 얻자마자 되돌립니다.
+     *
+     * v1.35: 번역 상자 창을 매 주기 지우고 다시 만들지 않고 `View.INVISIBLE` 로만 잠깐 가립니다
+     * (창 생성·제거 비용과 깜빡임 시간을 줄입니다).
      */
     private fun hideOverlaysForVideoFrame() {
         videoFrameHidden = true
         floatButton?.visibility = View.INVISIBLE
-        clearBlockWindows()
-        hideAccessibilityOverlay()
+        setBlockOverlaysVisible(false)
         hideStatus()
         removeMenu()
         hideHistoryPanel()
@@ -520,28 +546,84 @@ class CaptureService : Service() {
         releaseScreenRefresh()
     }
 
+    /**
+     * v1.35: 떠 있는 번역 상자 창들(블록별 창 또는 접근성 전체 화면 창)을 창을 떼지 않고
+     * 그리기만 멈춥니다(INVISIBLE). 다음 프레임 합성에서 화면에 그려지지 않습니다.
+     */
+    private fun setBlockOverlaysVisible(visible: Boolean) {
+        val target = if (visible) View.VISIBLE else View.INVISIBLE
+        for (window in blockWindows) {
+            runCatching { window.view.visibility = target }
+        }
+        runCatching { accessibilityOverlayView?.visibility = target }
+    }
+
     private fun restoreVideoOverlays() {
         if (exiting || !::windowManager.isInitialized) return
         val render = {
             floatButton?.visibility = View.VISIBLE
-            if (videoAuto && lastVideoBlocks.isNotEmpty()) {
-                showBlocks(lastVideoBlocks)
+            val blocks = lastVideoBlocks
+            // v1.35: 프레임을 기다리는 사이 새 번역이 도착했는데 숨김 때문에 못 그렸거나,
+            // 아직 상자 창이 없으면 지금 그립니다. 그 밖에는 창을 떼지 않고 보이기만 되돌립니다.
+            if (videoAuto && blocks.isNotEmpty() &&
+                (lastBlocks !== blocks || (blockWindows.isEmpty() && accessibilityOverlayView == null))
+            ) {
+                showBlocks(blocks)
+            } else {
+                setBlockOverlaysVisible(true)
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) render() else mainHandler.post { render() }
     }
 
-    /** 프레임 한 장을 얻은 직후(캡처 스레드): 오버레이 복구 → 영역 자르기 → 영·중·일 자동 OCR. */
+    /**
+     * v1.35: 프레임 한 장을 얻은 직후(캡처 스레드).
+     *
+     * 1. 오버레이를 되돌리고
+     * 2. 자막 영역에서 픽셀 표본만 드물게 읽어(초경량) 밝기 셀을 만든 뒤 직전 OCR 프레임과 비교합니다.
+     *    안 바뀌었으면 비트맵 생성·OCR을 통째로 건너뜁니다.
+     * 3. 바뀌었을 때만 자막 영역 높이만큼 비트맵을 만들고(전체 화면 복사 안 함) Sticky OCR → 번역으로 갑니다.
+     */
     private fun handleVideoFrame(image: Image?, session: Long, area: String) {
         if (image == null) {
             videoOcrBusy = false
             restoreVideoOverlays()
             return
         }
-        var bitmap = runCatching { imageToBitmap(image) }.getOrNull()
-        if (bitmap == null) bitmap = runCatching { imageToBitmap(image) }.getOrNull()
         val frameWidth = image.width
         val frameHeight = image.height
+        val cropFrame = VideoAutoPolicy.cropRect(area, frameWidth, frameHeight)
+        val topFrame = cropFrame?.top?.coerceIn(0, (frameHeight - 1).coerceAtLeast(0)) ?: 0
+        val regionHeight = (frameHeight - topFrame).coerceAtLeast(1)
+
+        // 1) 초경량 변화 감지: 자막 영역 표본 → 32×12 셀 평균 밝기.
+        val cells = runCatching {
+            val samples = sampleLuminance(image, topFrame, regionHeight)
+            FrameFingerprint.cellAverages(
+                samples,
+                SubtitleChangePolicy.SAMPLE_COLS,
+                SubtitleChangePolicy.SAMPLE_ROWS,
+                SubtitleChangePolicy.CELL_COLS,
+                SubtitleChangePolicy.CELL_ROWS
+            )
+        }.getOrNull()
+        val delta = if (cells != null) {
+            videoDelta.evaluate(cells)
+        } else {
+            SubtitleChangeDetector.Decision.CHANGED
+        }
+        if (!SubtitleChangeDetector.needsOcr(delta)) {
+            // 자막 영역이 그대로 → 비트맵·OCR 생략. 이미 떠 있는 번역 상자는 그대로 둡니다.
+            runCatching { image.close() }
+            videoFrameHidden = false
+            mainHandler.post { restoreVideoOverlays() }
+            videoOcrBusy = false
+            return
+        }
+
+        // 2) 바뀐 프레임만 자막 영역 높이만큼 비트맵을 만듭니다(전체 화면 복사 생략).
+        var bitmap = runCatching { imageToBitmap(image, topFrame, regionHeight) }.getOrNull()
+        if (bitmap == null) bitmap = runCatching { imageToBitmap(image, topFrame, regionHeight) }.getOrNull()
         runCatching { image.close() }
         // v1.34: 프레임을 얻은 즉시 번역 상자를 되돌려 깜빡임 간격을 최소화합니다.
         videoFrameHidden = false
@@ -551,33 +633,21 @@ class CaptureService : Service() {
             videoOcrBusy = false
             return
         }
-        var work = if (captureWidth > 0 && captureHeight > 0 &&
+        var work = bitmap
+        var offsetY = if (cropFrame == null) 0 else topFrame
+        if (captureWidth > 0 && captureHeight > 0 &&
             FrameSizePolicy.mismatch(frameWidth, frameHeight, captureWidth, captureHeight)
         ) {
+            val scaledTop = VideoAutoPolicy.cropRect(area, captureWidth, captureHeight)?.top ?: 0
+            val targetHeight = (captureHeight - scaledTop).coerceAtLeast(1)
             val resized = runCatching {
-                Bitmap.createScaledBitmap(bitmap, captureWidth, captureHeight, true)
+                Bitmap.createScaledBitmap(work, captureWidth, targetHeight, true)
             }.getOrNull()
-            if (resized != null && resized !== bitmap) {
-                runCatching { bitmap.recycle() }
-                resized
-            } else {
-                bitmap
-            }
-        } else {
-            bitmap
-        }
-        var offsetY = 0
-        val crop = VideoAutoPolicy.cropRect(area, work.width, work.height)
-        if (crop != null) {
-            val top = crop.top.coerceIn(0, work.height - 1)
-            val cropped = runCatching {
-                Bitmap.createBitmap(work, 0, top, work.width, work.height - top)
-            }.getOrNull()
-            if (cropped != null && cropped !== work) {
+            if (resized != null && resized !== work) {
                 runCatching { work.recycle() }
-                work = cropped
-                offsetY = top
+                work = resized
             }
+            offsetY = scaledTop
         }
         val ocrBitmap = work
         val config = TranslationConfigStore.load(videoPrefs())
@@ -585,13 +655,13 @@ class CaptureService : Service() {
         // OCR 콜백이 오지 않아도 다음 주기가 막히지 않게 8초 감시를 겁니다.
         mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
         mainHandler.postDelayed(videoOcrTimeoutRunnable, VideoAutoPolicy.OCR_TIMEOUT_MS)
-        // 동영상 모드는 원문 언어 설정과 관계없이 영·중·일을 자동 감지합니다.
-        Translator.recognizeLines(ocrBitmap, LanguageCatalog.AUTO, config.targetLang) { lines, _ ->
+        // v1.35: 동영상 자막 전용 OCR — 한국어 제외, Sticky(직전 인식기 하나만 먼저) + 3종 프로브/폴백.
+        Translator.recognizeVideoLines(ocrBitmap, config.targetLang, videoSticky, area) { lines, _ ->
             runCatching { ocrBitmap.recycle() }
             mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
             if (!videoAuto || session != videoSession) {
                 videoOcrBusy = false
-                return@recognizeLines
+                return@recognizeVideoLines
             }
             val shifted = if (offsetY == 0) {
                 lines
@@ -639,11 +709,16 @@ class CaptureService : Service() {
                     videoGate.cancel()
                     lastVideoBlocks = emptyList()
                     mainHandler.post {
-                        if (videoAuto && session == videoSession && !videoFrameHidden) clearBlocks()
+                        // v1.35: 숨김 중이어도 상자를 지웁니다. 숨김만 되돌리면 옛 번역 상자가 남습니다.
+                        if (videoAuto && session == videoSession) clearBlocks()
                     }
                 }
-                VideoSubtitleTracker.Decision.UNCHANGED,
-                VideoSubtitleTracker.Decision.IGNORE_EMPTY -> {}
+                VideoSubtitleTracker.Decision.IGNORE_EMPTY -> {
+                    // 자막이 사라진 것을 확인하려면 빈 OCR이 두 번 이어져야 합니다(EMPTY_CLEAR_FRAMES).
+                    // 변화 감지가 같은 빈 화면을 건너뛰지 않도록 다음 회차 OCR을 강제합니다.
+                    if (videoTracker.lastSignature.isNotEmpty()) videoDelta.forceNextOcr()
+                }
+                VideoSubtitleTracker.Decision.UNCHANGED -> {}
             }
             videoOcrBusy = false
         }
@@ -1616,6 +1691,11 @@ class CaptureService : Service() {
         private val onImageAvailable =
             ImageReader.OnImageAvailableListener { grab() }
 
+        /** v1.35: 지연 강제 리프레시(1×1 창). 재생 중 동영상에서는 프레임이 먼저 와 취소됩니다. */
+        private val refreshRunnable = Runnable {
+            if (!finished.get()) requestScreenRefresh()
+        }
+
         private val onTimeout = Runnable {
             if (finished.get()) return@Runnable
             when (policy.onTimeout()) {
@@ -1633,6 +1713,7 @@ class CaptureService : Service() {
         fun cancel() {
             if (!finished.compareAndSet(false, true)) return
             captureHandler.removeCallbacks(onTimeout)
+            captureHandler.removeCallbacks(refreshRunnable)
             runCatching { reader.setOnImageAvailableListener(null, null) }
             releaseScreenRefresh()
             if (activeFrameWaiter === this) activeFrameWaiter = null
@@ -1703,7 +1784,14 @@ class CaptureService : Service() {
         private fun waitAgain(refresh: Boolean) {
             if (finished.get()) return
             captureHandler.removeCallbacks(onTimeout)
-            if (refresh) requestScreenRefresh()
+            if (refresh) {
+                captureHandler.removeCallbacks(refreshRunnable)
+                if (policy.refreshDelayMs() <= 0L) {
+                    requestScreenRefresh()
+                } else {
+                    captureHandler.postDelayed(refreshRunnable, policy.refreshDelayMs())
+                }
+            }
             policy.onWaitStarted()
             captureHandler.postDelayed(onTimeout, policy.timeoutMs(freshReader))
         }
@@ -1715,6 +1803,7 @@ class CaptureService : Service() {
             }
             if (activeFrameWaiter === this) activeFrameWaiter = null
             captureHandler.removeCallbacks(onTimeout)
+            captureHandler.removeCallbacks(refreshRunnable)
             runCatching { reader.setOnImageAvailableListener(null, null) }
             releaseScreenRefresh()
             onFrame(image)
@@ -1765,20 +1854,65 @@ class CaptureService : Service() {
         }
     }
 
-    private fun imageToBitmap(image: Image): Bitmap {
+    /**
+     * v1.35: 자막 영역([topRow]부터 [rows]줄)에서 드물게 픽셀을 표본해 밝기(0~255) 배열로 돌려줍니다.
+     * [SubtitleChangePolicy.SAMPLE_COLS]×[SAMPLE_ROWS] 격자 한 점씩만 읽어 비트맵 복사·OCR 없이
+     * 1ms 안에 화면이 바뀌었는지 보는 용도입니다. Buffer 위치는 건드리지 않는 절대 읽기를 씁니다.
+     */
+    private fun sampleLuminance(image: Image, topRow: Int, rows: Int): IntArray {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val width = image.width
+        val height = image.height
+        val cols = SubtitleChangePolicy.SAMPLE_COLS
+        val gridRows = SubtitleChangePolicy.SAMPLE_ROWS
+        val out = IntArray(cols * gridRows)
+        val safeTop = topRow.coerceIn(0, (height - 1).coerceAtLeast(0))
+        val safeRows = rows.coerceIn(1, height - safeTop)
+        for (gy in 0 until gridRows) {
+            // 표본이 자막 영역 안쪽에 고르게 놓이도록 각 칸의 가운데에서 읽습니다.
+            val y = safeTop + (((gy * 2 + 1) * safeRows) / (gridRows * 2)).coerceIn(0, safeRows - 1)
+            val rowOffset = y * rowStride
+            for (gx in 0 until cols) {
+                val x = (((gx * 2 + 1) * width) / (cols * 2)).coerceIn(0, width - 1)
+                val index = rowOffset + x * pixelStride
+                val r = buffer.get(index).toInt() and 0xFF
+                val g = buffer.get(index + 1).toInt() and 0xFF
+                val b = buffer.get(index + 2).toInt() and 0xFF
+                out[gy * cols + gx] = (r * 299 + g * 587 + b * 114) / 1000
+            }
+        }
+        return out
+    }
+
+    /**
+     * v1.35: 프레임의 [topRow]부터 [rowCount]줄만 비트맵으로 복사합니다.
+     * 자막 영역만 읽을 때 전체 화면(약 10MB)을 복사하지 않아 할당·복사 시간을 줄입니다.
+     */
+    private fun imageToBitmap(image: Image, topRow: Int = 0, rowCount: Int = image.height): Bitmap {
         val plane = image.planes[0]
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val width = image.width
         val height = image.height
+        val startRow = topRow.coerceIn(0, (height - 1).coerceAtLeast(0))
+        val rows = rowCount.coerceIn(1, height - startRow)
         val rowPadding = rowStride - pixelStride * width
         val paddedWidth = width + rowPadding / pixelStride
-        val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+        val raw = Bitmap.createBitmap(paddedWidth, rows, Bitmap.Config.ARGB_8888)
         // 버퍼 위치가 앞서 실패한 변환 때문에 밀려 있을 수 있어 되감고 복사합니다.
         runCatching { plane.buffer.rewind() }
+        if (startRow > 0) {
+            val offset = startRow.toLong() * rowStride.toLong()
+            if (offset <= plane.buffer.limit().toLong()) {
+                runCatching { plane.buffer.position(offset.toInt()) }
+            }
+        }
         raw.copyPixelsFromBuffer(plane.buffer)
         if (rowPadding == 0) return raw
-        val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+        val cropped = Bitmap.createBitmap(raw, 0, 0, width, rows)
         if (cropped !== raw) raw.recycle()
         return cropped
     }

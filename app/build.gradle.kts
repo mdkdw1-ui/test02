@@ -14,8 +14,8 @@ defaultConfig {
 applicationId = "com.dsa.test02"
 minSdk = 26
 targetSdk = 34
-versionCode = 134
-versionName = "1.34"
+versionCode = 135
+versionName = "1.35"
 }
 signingConfigs {
 if (hasKeystore) {

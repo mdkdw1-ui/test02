@@ -12,6 +12,14 @@ object OcrInputPolicy {
     const val MAX_DIMENSION = 2560
     const val MIN_WIDTH = 1000
 
+    /** v1.35: 동영상 자막 영역 OCR의 축소 상한(긴 변 1024px). 자막 글자 가독성은 유지하며 픽셀을 줄입니다. */
+    const val VIDEO_MAX_DIMENSION = 1024
+    const val VIDEO_MIN_WIDTH = 640
+
+    /** v1.35: 동영상 '전체 화면'을 고른 경우의 축소 상한(작은 간판·메시지 글자를 더 살립니다). */
+    const val VIDEO_FULL_MAX_DIMENSION = 1440
+    const val VIDEO_FULL_MIN_WIDTH = 800
+
     /** scaleX/scaleY는 축소본 좌표에 곱하면 원본 좌표가 되는 값입니다. */
     data class Result(
         val width: Int,
@@ -35,6 +43,34 @@ object OcrInputPolicy {
         val scaledWidth = (width * factor).toInt().coerceAtLeast(1)
         val scaledHeight = (height * factor).toInt().coerceAtLeast(1)
         if (minOf(scaledWidth, scaledHeight) < minWidth) return Result(width, height, 1f, 1f)
+        return Result(
+            width = scaledWidth,
+            height = scaledHeight,
+            scaleX = width.toFloat() / scaledWidth,
+            scaleY = height.toFloat() / scaledHeight
+        )
+    }
+
+    /**
+     * v1.35: 동영상 자막 OCR은 가로 해상도만 [minWidth] 이상 남기고 긴 변을 [maxDimension]까지 줄입니다.
+     * 가로로 긴 가로 영상의 자막 띠(예: 2400×454)도 줄일 수 있게, 세로 길이가 아니라 **가로 폭**을
+     * 기준으로 최소 해상도를 검사합니다.
+     */
+    fun targetVideo(
+        width: Int,
+        height: Int,
+        areaMode: String = VideoAutoPolicy.AREA_SUBTITLE
+    ): Result {
+        val subtitle = VideoAutoPolicy.normalizeArea(areaMode) != VideoAutoPolicy.AREA_FULL
+        val maxDimension = if (subtitle) VIDEO_MAX_DIMENSION else VIDEO_FULL_MAX_DIMENSION
+        val minWidth = if (subtitle) VIDEO_MIN_WIDTH else VIDEO_FULL_MIN_WIDTH
+        if (width <= 0 || height <= 0) return Result(width, height, 1f, 1f)
+        val longest = maxOf(width, height)
+        if (longest <= maxDimension) return Result(width, height, 1f, 1f)
+        val factor = maxDimension.toFloat() / longest
+        val scaledWidth = (width * factor).toInt().coerceAtLeast(1)
+        val scaledHeight = (height * factor).toInt().coerceAtLeast(1)
+        if (scaledWidth < minWidth) return Result(width, height, 1f, 1f)
         return Result(
             width = scaledWidth,
             height = scaledHeight,

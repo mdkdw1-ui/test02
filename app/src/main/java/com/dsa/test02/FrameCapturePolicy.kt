@@ -29,7 +29,8 @@ class FrameCapturePolicy(
     private val maxAcquireRetries: Int = DEFAULT_MAX_ACQUIRE_RETRIES,
     private val acquireRetryDelayMs: Long = DEFAULT_ACQUIRE_RETRY_DELAY_MS,
     private val staleToleranceMs: Long = DEFAULT_STALE_TOLERANCE_MS,
-    private val trustWindowMs: Long = DEFAULT_TRUST_WINDOW_MS
+    private val trustWindowMs: Long = DEFAULT_TRUST_WINDOW_MS,
+    private val refreshDelayMs: Long = DEFAULT_REFRESH_DELAY_MS
 ) {
     /** 대기 결과에 따라 서비스가 할 일. */
     enum class Action {
@@ -123,6 +124,14 @@ class FrameCapturePolicy(
     /** 같은 대기를 다시 시작할 때의 지연(짧은 backoff). */
     fun acquireRetryDelayMs(): Long = acquireRetryDelayMs
 
+    /**
+     * v1.35: 강제 리프레시(1×1 창)를 바로 붙이지 않고 이만큼 기다렸다가 붙입니다.
+     * 0이면 바로 붙입니다(수동 캡처 기본 — v1.32와 같음).
+     * 동영상 모드는 재생 중이면 다음 프레임이 16~33ms 안에 오므로 기다렸다가,
+     * 정말 프레임이 안 올 때만 리프레시 창을 붙여 main 스레드 일을 줄입니다.
+     */
+    fun refreshDelayMs(): Long = refreshDelayMs
+
     /** 남은 대기 횟수. */
     fun attemptsLeft(): Int = (attempts - waits).coerceAtLeast(0)
 
@@ -173,6 +182,9 @@ class FrameCapturePolicy(
 
         /** acquire 예외 후 다시 잡기까지의 지연(ms). */
         const val DEFAULT_ACQUIRE_RETRY_DELAY_MS = 20L
+
+        /** v1.35: 강제 리프레시 지연 기본값(0 = 즉시, 수동 캡처는 기존과 같음). */
+        const val DEFAULT_REFRESH_DELAY_MS = 0L
 
         /** 숨긴 시각과 같은 순간에 만들어진 프레임은 허용합니다(ms). */
         const val DEFAULT_STALE_TOLERANCE_MS = 0L

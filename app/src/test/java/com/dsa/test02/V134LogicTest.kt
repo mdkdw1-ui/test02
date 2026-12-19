@@ -23,10 +23,11 @@ class V134LogicTest {
     // ------------------------------------------------------------ 버전
 
     @Test
-    fun versionIs134() {
-        assertEquals(134, AppBrand.VERSION_CODE)
-        assertEquals("1.34", AppBrand.VERSION_NAME)
-        assertEquals("My 화면번역 v1.34", AppBrand.titleWithVersion())
+    fun versionIs134OrLater() {
+        // v1.35에서 버전이 올라 "134 이상 + build.gradle 일치"로 완화합니다(V125~V133와 같은 방식).
+        assertTrue(AppBrand.VERSION_CODE >= 134)
+        assertEquals("1." + (AppBrand.VERSION_CODE - 100), AppBrand.VERSION_NAME)
+        assertEquals("My 화면번역 v${AppBrand.VERSION_NAME}", AppBrand.titleWithVersion())
     }
 
     @Test
@@ -36,8 +37,7 @@ class V134LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("134", code)
-        assertEquals("1.34", name)
+        assertTrue((code?.toIntOrNull() ?: 0) >= 134)
         assertEquals(AppBrand.VERSION_CODE.toString(), code)
         assertEquals(AppBrand.VERSION_NAME, name)
     }
@@ -178,7 +178,8 @@ class V134LogicTest {
 
     @Test
     fun defaultAreaIsFullScreenAndSubtitleCropIsBottom42Percent() {
-        assertEquals(VideoAutoPolicy.AREA_FULL, VideoAutoPolicy.DEFAULT_AREA)
+        // v1.35: 기본 영역이 하단 자막(화면 아래 42%)으로 바뀌었습니다.
+        assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoAutoPolicy.DEFAULT_AREA)
         assertNull(VideoAutoPolicy.cropRect(VideoAutoPolicy.AREA_FULL, 1080, 2400))
         val crop = VideoAutoPolicy.cropRect(VideoAutoPolicy.AREA_SUBTITLE, 1080, 2400)
         assertNotNull(crop)
@@ -189,7 +190,7 @@ class V134LogicTest {
         assertEquals(1008, crop.height)
         assertEquals(1392, crop.top)
         assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoAutoPolicy.normalizeArea(" subtitle "))
-        assertEquals(VideoAutoPolicy.AREA_FULL, VideoAutoPolicy.normalizeArea("bogus"))
+        assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoAutoPolicy.normalizeArea("bogus"))
         assertNull(VideoAutoPolicy.cropRect(VideoAutoPolicy.AREA_SUBTITLE, 0, 0))
     }
 
@@ -275,7 +276,8 @@ class V134LogicTest {
         assertTrue(policy.attemptCount in 1..3)
         assertTrue(policy.timeoutMs(freshReader = false) <= FrameCapturePolicy.DEFAULT_FIRST_TIMEOUT_MS)
         assertTrue(policy.timeoutMs(freshReader = true) <= FrameCapturePolicy.DEFAULT_FRESH_READER_TIMEOUT_MS)
-        assertTrue(VideoAutoPolicy.INTERVAL_MS in 600L..800L)
+        // v1.35: 주기를 700ms → 300ms로 단축(300~350ms 범위).
+        assertTrue(VideoAutoPolicy.INTERVAL_MS in 300L..350L)
         assertTrue(VideoAutoPolicy.START_DELAY_MS > 0L)
     }
 
@@ -299,11 +301,14 @@ class V134LogicTest {
         assertEquals(2, VideoModeSetting.areaModes.size)
         assertEquals(VideoAutoPolicy.AREA_FULL, VideoModeSetting.areaModes[0])
         assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoModeSetting.areaModes[1])
-        assertEquals(0, VideoModeSetting.indexOfArea(null))
+        // v1.35: 기본값이 하단 자막 영역이라 indexOfArea(null)은 SUBTITLE 위치(1)입니다.
+        assertEquals(1, VideoModeSetting.indexOfArea(null))
         assertEquals(1, VideoModeSetting.indexOfArea("subtitle"))
+        assertEquals(0, VideoModeSetting.indexOfArea("full"))
         assertTrue(VideoModeSetting.areaLabel(VideoAutoPolicy.AREA_FULL).contains("전체 화면"))
         assertTrue(VideoModeSetting.areaLabel(VideoAutoPolicy.AREA_SUBTITLE).contains("42%"))
-        assertTrue(VideoModeSetting.areaDescription(VideoAutoPolicy.AREA_FULL).contains("기본"))
+        assertTrue(VideoModeSetting.areaDescription(VideoAutoPolicy.AREA_FULL).contains("전체"))
+        assertTrue(VideoModeSetting.areaDescription(VideoAutoPolicy.AREA_SUBTITLE).contains("기본"))
         assertEquals("video_auto", VideoModeSetting.KEY_VIDEO_AUTO)
         assertEquals("video_area", VideoModeSetting.KEY_VIDEO_AREA)
     }
@@ -324,7 +329,8 @@ class V134LogicTest {
         assertTrue(src.contains("VideoSubtitleTracker"))
         assertTrue(src.contains("VideoAutoPolicy.framePolicy()"))
         assertTrue(src.contains("videoGate.isCurrent(generation)"))
-        assertTrue(src.contains("LanguageCatalog.AUTO, config.targetLang"))
+        assertTrue(src.contains("Translator.recognizeVideoLines"))
+        assertTrue(src.contains("videoSticky"))
         assertTrue("동영상 모드에서는 움직임 숨김 감시를 끕니다", src.contains("if (videoAuto) return"))
         assertTrue(src.contains("videoPrefs().edit().putBoolean(VideoModeSetting.KEY_VIDEO_AUTO, enabled)"))
     }

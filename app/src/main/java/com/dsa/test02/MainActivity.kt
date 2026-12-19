@@ -202,7 +202,7 @@ class MainActivity : Activity() {
         fun refreshVideoNote() {
             val on = prefs.getBoolean(VideoModeSetting.KEY_VIDEO_AUTO, false)
             val area = VideoAutoPolicy.normalizeArea(
-                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA_V135, VideoAutoPolicy.DEFAULT_AREA)
             )
             videoNote.text = (if (on) "지금 켜짐 · " else "지금 꺼짐 · ") +
                 VideoModeSetting.areaDescription(area) +
@@ -221,13 +221,13 @@ class MainActivity : Activity() {
             VideoModeSetting.areaModes,
             { VideoModeSetting.areaLabel(it) },
             VideoModeSetting.indexOfArea(
-                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA).orEmpty()
+                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA_V135, VideoAutoPolicy.DEFAULT_AREA).orEmpty()
             )
         )
         videoAreaSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 val area = VideoModeSetting.areaModes.getOrElse(position) { VideoAutoPolicy.DEFAULT_AREA }
-                prefs.edit().putString(VideoModeSetting.KEY_VIDEO_AREA, area).apply()
+                prefs.edit().putString(VideoModeSetting.KEY_VIDEO_AREA_V135, area).apply()
                 refreshVideoNote()
                 if (videoUiReady) notifyServiceRefresh()
             }

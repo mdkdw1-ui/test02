@@ -135,6 +135,16 @@ object AutoOcrPolicy {
     }
 
     /**
+     * v1.35: 선택 결과에 점수 1위 후보의 인식기([winnerKind])와 후보가 남은 인식기 종류([kindsPresent])를
+     * 함께 보탭니다. 동영상 Sticky OCR이 다음 회차에 어떤 인식기를 먼저 돌릴지 정하는 데 씁니다.
+     */
+    data class Selection(
+        val lines: List<Candidate>,
+        val winnerKind: LanguageCatalog.OcrKind?,
+        val kindsPresent: Set<LanguageCatalog.OcrKind>
+    )
+
+    /**
      * 여러 인식기의 후보를 골라 번역할 줄 목록(위→아래, 왼→오른쪽)을 돌려줍니다.
      *
      * 겹치는 후보는 점수가 가장 높은 하나만 남기고, 그 뒤 타겟 언어 줄을 뺍니다.
@@ -143,7 +153,12 @@ object AutoOcrPolicy {
     fun select(
         candidates: List<Candidate>,
         targetLang: String = LanguageCatalog.KO
-    ): List<Candidate> {
+    ): List<Candidate> = selectDetailed(candidates, targetLang).lines
+
+    fun selectDetailed(
+        candidates: List<Candidate>,
+        targetLang: String = LanguageCatalog.KO
+    ): Selection {
         val target = LanguageCatalog.normalizeTarget(targetLang)
         val scored = ArrayList<Pair<Candidate, Double>>()
         for (c in candidates) {
@@ -169,6 +184,10 @@ object AutoOcrPolicy {
             // 한 관리자 인식기 결과가 통째로 한 언어로 판별되면 그 언어로 번역합니다.
             LanguageCatalog.detectLanguage(candidate.text) != target
         }
-        return translated.sortedWith(compareBy({ it.top }, { it.left }, { it.right }, { it.bottom }))
+        return Selection(
+            lines = translated.sortedWith(compareBy({ it.top }, { it.left }, { it.right }, { it.bottom })),
+            winnerKind = kept.firstOrNull()?.kind,
+            kindsPresent = kept.map { it.kind }.toSet()
+        )
     }
 }
