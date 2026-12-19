@@ -169,6 +169,47 @@ class CaptureService : Service() {
         }
     }
 
+    // ------------------------------------------------- v1.34 동영상 자동 번역
+    /** 동영상 자동 번역 모드가 켜져 있는지. */
+    @Volatile
+    private var videoAuto = false
+
+    /** 동영상 자동 모드에서 읽을 영역(전체 화면 / 하단 자막 42%). */
+    @Volatile
+    private var videoArea = VideoAutoPolicy.DEFAULT_AREA
+
+    /** 프레임 대기 + OCR 이 진행 중이면 다음 주기의 캡처를 건너뜁니다. */
+    @Volatile
+    private var videoOcrBusy = false
+
+    /** 프레임을 얻기 위해 우리 오버레이를 잠깐 숨긴 상태인지. */
+    @Volatile
+    private var videoFrameHidden = false
+
+    /** 동영상 모드 세션 번호(끄기·다시 켜기 사이에 늦게 온 콜백을 무효화). */
+    @Volatile
+    private var videoSession = 0L
+
+    private var videoWaiter: FrameWaiter? = null
+    private val videoTracker = VideoSubtitleTracker()
+
+    /** v1.34: 새 자막마다 세대를 올려 옛 자막의 늦은 번역 결과가 화면을 덮지 않게 합니다. */
+    private val videoGate = RequestGate()
+
+    @Volatile
+    private var lastVideoBlocks: List<TranslatedBlock> = emptyList()
+
+    private val videoTickRunnable = object : Runnable {
+        override fun run() {
+            if (!videoAuto) return
+            videoTick()
+            if (videoAuto) mainHandler.postDelayed(this, VideoAutoPolicy.INTERVAL_MS)
+        }
+    }
+
+    /** OCR 콜백이 끝내 오지 않을 때 동영상 주기가 '번역 중'으로 굳지 않게 푸는 감시. */
+    private val videoOcrTimeoutRunnable = Runnable { videoOcrBusy = false }
+
     // 같은 화면을 다시 번역할 때 OCR·번역을 건너뛰기 위한 지문/결과 캐시
     // v1.33: 캡처 스레드와 메인 스레드가 함께 읽고 써서 가시성을 보장합니다.
     @Volatile
@@ -309,14 +350,312 @@ class CaptureService : Service() {
         ProjectionHolder.config = TranslationConfigStore.load(
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         )
-        if (intent?.action == ACTION_REFRESH) {
+        if (intent?.action == ACTION_REFRESH && !videoFrameHidden) {
             floatButton?.visibility = View.VISIBLE
         }
         if (floatButton == null) showFloatButton()
         updateBubbleState()
         Translator.preload()
         isRunning = true
+        // v1.34: 설정 화면·플로팅 메뉴의 동영상 자동 번역 스위치를 지금 상태에 맞춥니다.
+        syncVideoFromPrefs()
         return START_NOT_STICKY
+    }
+
+    // ------------------------------------------------- v1.34 동영상 자동 번역
+
+    private fun videoPrefs() = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+
+    private fun saveVideoPref(enabled: Boolean) {
+        videoPrefs().edit().putBoolean(VideoModeSetting.KEY_VIDEO_AUTO, enabled).apply()
+    }
+
+    private fun loadVideoArea(): String = VideoAutoPolicy.normalizeArea(
+        videoPrefs().getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+    )
+
+    /** 설정 화면에서 바꾼 동영상 모드·영역 설정을 서비스에 반영합니다. */
+    private fun syncVideoFromPrefs() {
+        val prefs = videoPrefs()
+        val wanted = prefs.getBoolean(VideoModeSetting.KEY_VIDEO_AUTO, false)
+        videoArea = VideoAutoPolicy.normalizeArea(
+            prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+        )
+        if (wanted && ProjectionHolder.projection != null) {
+            if (!videoAuto) startVideoMode(announce = false)
+        } else if (!wanted && videoAuto) {
+            stopVideoMode(announce = false)
+        }
+    }
+
+    private fun startVideoMode(announce: Boolean = true) {
+        if (videoAuto) return
+        if (ProjectionHolder.projection == null) {
+            requestProjectionFromUser()
+            return
+        }
+        videoAuto = true
+        videoSession++
+        videoArea = loadVideoArea()
+        videoOcrBusy = false
+        videoFrameHidden = false
+        videoTracker.reset()
+        videoGate.cancel()
+        lastVideoBlocks = emptyList()
+        saveVideoPref(true)
+        // 동영상 재생 중에는 화면이 매번 바뀌므로 기존 움직임 숨김 감시는 끕니다.
+        // 이전 수동 번역 상자가 남아 있으면 지우고 동영상 번역으로 새로 시작합니다.
+        stopMotionWatch()
+        clearBlocks()
+        mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+        hideHistoryPanel()
+        if (announce) {
+            showStatus(VideoModeSetting.startMessage(videoArea), autoHideMs = 2_200)
+        }
+        updateBubbleState()
+        mainHandler.removeCallbacks(videoTickRunnable)
+        mainHandler.postDelayed(
+            videoTickRunnable,
+            if (announce) VideoAutoPolicy.START_DELAY_MS else 150L
+        )
+    }
+
+    private fun stopVideoMode(announce: Boolean) {
+        mainHandler.removeCallbacks(videoTickRunnable)
+        if (!videoAuto) return
+        videoAuto = false
+        videoSession++
+        videoGate.cancel()
+        mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+        cancelVideoWaiter()
+        videoTracker.reset()
+        lastVideoBlocks = emptyList()
+        // 끄면 번역 상자·상태를 즉시 정리합니다.
+        clearBlocks()
+        hideStatus()
+        saveVideoPref(false)
+        if (announce) showStatus(VideoModeSetting.STOP_MESSAGE, autoHideMs = 1_600)
+        updateBubbleState()
+    }
+
+    /** 진행 중인 동영상 프레임 대기를 조용히 취소하고 오버레이를 되돌립니다. */
+    private fun cancelVideoWaiter() {
+        val waiter = videoWaiter
+        videoWaiter = null
+        waiter?.cancel()
+        videoOcrBusy = false
+        if (videoFrameHidden) {
+            videoFrameHidden = false
+            restoreVideoOverlays()
+        }
+    }
+
+    /** 일반 번역 요청이 들어오면 진행 중인 동영상 캡처 주기를 비켜 줍니다. */
+    private fun interruptVideoCycle() {
+        if (!videoAuto) return
+        videoGate.cancel()
+        videoSession++
+        cancelVideoWaiter()
+        videoOcrBusy = false
+    }
+
+    /** 한 주기: 오버레이를 잠깐 숨기고 프레임 한 장을 기다립니다(프레임은 16~50ms 안에 옵니다). */
+    private fun videoTick() {
+        if (!videoAuto || exiting) return
+        if (ProjectionHolder.projection == null) {
+            stopVideoMode(announce = false)
+            return
+        }
+        if (capturing || videoOcrBusy) return
+        // 설정 화면(우리 앱)이 앞에 있으면 자기 화면은 번역하지 않습니다.
+        if (MainActivity.isVisible) return
+        // 사용자가 메뉴·기록·결과 창을 보고 있으면 방해하지 않습니다.
+        if (menuView != null || historyPanel != null || regionView != null || resultView != null) return
+        if (videoWaiter != null) return
+        videoOcrBusy = true
+        val session = videoSession
+        videoArea = loadVideoArea()
+        mainHandler.post {
+            if (!videoAuto || exiting || session != videoSession) {
+                videoOcrBusy = false
+                return@post
+            }
+            hideOverlaysForVideoFrame()
+            val hiddenAtNanos = System.nanoTime()
+            val hadReader = imageReader != null
+            val reader = ensureDisplay()
+            if (reader == null) {
+                videoOcrBusy = false
+                restoreVideoOverlays()
+                return@post
+            }
+            val waiter = FrameWaiter(
+                reader,
+                freshReader = !hadReader,
+                hiddenAtNanos = hiddenAtNanos,
+                policy = VideoAutoPolicy.framePolicy()
+            ) { image ->
+                videoWaiter = null
+                handleVideoFrame(image, session, videoArea)
+            }
+            videoWaiter = waiter
+            waiter.start()
+        }
+    }
+
+    /**
+     * 프레임을 읽기 직전 우리 오버레이(버블·번역 상자·상태 필·메뉴)를 잠깐 뗍니다.
+     * 마지막 번역([lastVideoBlocks])은 메모리에 그대로 두어 프레임을 얻자마자 되돌립니다.
+     */
+    private fun hideOverlaysForVideoFrame() {
+        videoFrameHidden = true
+        floatButton?.visibility = View.INVISIBLE
+        clearBlockWindows()
+        hideAccessibilityOverlay()
+        hideStatus()
+        removeMenu()
+        hideHistoryPanel()
+        removeOverlayImmediate(resultView)
+        resultView = null
+        releaseScreenRefresh()
+    }
+
+    private fun restoreVideoOverlays() {
+        if (exiting || !::windowManager.isInitialized) return
+        val render = {
+            floatButton?.visibility = View.VISIBLE
+            if (videoAuto && lastVideoBlocks.isNotEmpty()) {
+                showBlocks(lastVideoBlocks)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) render() else mainHandler.post { render() }
+    }
+
+    /** 프레임 한 장을 얻은 직후(캡처 스레드): 오버레이 복구 → 영역 자르기 → 영·중·일 자동 OCR. */
+    private fun handleVideoFrame(image: Image?, session: Long, area: String) {
+        if (image == null) {
+            videoOcrBusy = false
+            restoreVideoOverlays()
+            return
+        }
+        var bitmap = runCatching { imageToBitmap(image) }.getOrNull()
+        if (bitmap == null) bitmap = runCatching { imageToBitmap(image) }.getOrNull()
+        val frameWidth = image.width
+        val frameHeight = image.height
+        runCatching { image.close() }
+        // v1.34: 프레임을 얻은 즉시 번역 상자를 되돌려 깜빡임 간격을 최소화합니다.
+        videoFrameHidden = false
+        mainHandler.post { restoreVideoOverlays() }
+        if (!videoAuto || session != videoSession || bitmap == null) {
+            runCatching { bitmap?.recycle() }
+            videoOcrBusy = false
+            return
+        }
+        var work = if (captureWidth > 0 && captureHeight > 0 &&
+            FrameSizePolicy.mismatch(frameWidth, frameHeight, captureWidth, captureHeight)
+        ) {
+            val resized = runCatching {
+                Bitmap.createScaledBitmap(bitmap, captureWidth, captureHeight, true)
+            }.getOrNull()
+            if (resized != null && resized !== bitmap) {
+                runCatching { bitmap.recycle() }
+                resized
+            } else {
+                bitmap
+            }
+        } else {
+            bitmap
+        }
+        var offsetY = 0
+        val crop = VideoAutoPolicy.cropRect(area, work.width, work.height)
+        if (crop != null) {
+            val top = crop.top.coerceIn(0, work.height - 1)
+            val cropped = runCatching {
+                Bitmap.createBitmap(work, 0, top, work.width, work.height - top)
+            }.getOrNull()
+            if (cropped != null && cropped !== work) {
+                runCatching { work.recycle() }
+                work = cropped
+                offsetY = top
+            }
+        }
+        val ocrBitmap = work
+        val config = TranslationConfigStore.load(videoPrefs())
+        ProjectionHolder.config = config
+        // OCR 콜백이 오지 않아도 다음 주기가 막히지 않게 8초 감시를 겁니다.
+        mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+        mainHandler.postDelayed(videoOcrTimeoutRunnable, VideoAutoPolicy.OCR_TIMEOUT_MS)
+        // 동영상 모드는 원문 언어 설정과 관계없이 영·중·일을 자동 감지합니다.
+        Translator.recognizeLines(ocrBitmap, LanguageCatalog.AUTO, config.targetLang) { lines, _ ->
+            runCatching { ocrBitmap.recycle() }
+            mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+            if (!videoAuto || session != videoSession) {
+                videoOcrBusy = false
+                return@recognizeLines
+            }
+            val shifted = if (offsetY == 0) {
+                lines
+            } else {
+                lines.map { line ->
+                    RawLine(
+                        line.text,
+                        Rect(line.rect.left, line.rect.top + offsetY, line.rect.right, line.rect.bottom + offsetY),
+                        line.style,
+                        line.sourceRects.map { source ->
+                            Rect(source.left, source.top + offsetY, source.right, source.bottom + offsetY)
+                        }
+                    )
+                }
+            }
+            val signature = VideoAutoPolicy.signature(
+                shifted.map { VideoAutoPolicy.TextLine(it.text, it.rect.left, it.rect.top) }
+            )
+            when (videoTracker.onOcr(signature)) {
+                VideoSubtitleTracker.Decision.TRANSLATE -> {
+                    val generation = videoGate.begin()
+                    val videoConfig = config.copy(sourceLang = LanguageCatalog.AUTO)
+                    Translator.translateBlocks(
+                        shifted,
+                        videoConfig,
+                        onUpdate = { blocks, _ ->
+                            if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
+                                blocks.isNotEmpty()
+                            ) {
+                                lastVideoBlocks = blocks
+                                requestVideoRender(blocks, generation, session)
+                            }
+                        },
+                        onDone = { blocks, _, _ ->
+                            if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
+                                blocks.isNotEmpty()
+                            ) {
+                                lastVideoBlocks = blocks
+                                requestVideoRender(blocks, generation, session)
+                            }
+                        }
+                    )
+                }
+                VideoSubtitleTracker.Decision.CLEAR -> {
+                    videoGate.cancel()
+                    lastVideoBlocks = emptyList()
+                    mainHandler.post {
+                        if (videoAuto && session == videoSession && !videoFrameHidden) clearBlocks()
+                    }
+                }
+                VideoSubtitleTracker.Decision.UNCHANGED,
+                VideoSubtitleTracker.Decision.IGNORE_EMPTY -> {}
+            }
+            videoOcrBusy = false
+        }
+    }
+
+    /** 새 자막의 번역 결과를 메인 스레드에서 그립니다. 더 새 자막이 들어왔으면 그리지 않습니다. */
+    private fun requestVideoRender(blocks: List<TranslatedBlock>, generation: Long, session: Long) {
+        mainHandler.post {
+            if (!videoAuto || exiting || session != videoSession || videoFrameHidden) return@post
+            if (!videoGate.isCurrent(generation) || lastVideoBlocks !== blocks) return@post
+            showBlocks(blocks)
+        }
     }
 
     private fun onProjectionStopped(stopped: MediaProjection) {
@@ -324,6 +663,8 @@ class CaptureService : Service() {
         if (CaptureSessionPolicy.isStaleCallback(ProjectionHolder.projection, stopped)) return
         if (exiting) return
         ProjectionHolder.projection = null
+        // v1.34: 화면 공유가 끊기면 동영상 자동 번역 주기도 멈춥니다.
+        if (videoAuto) stopVideoMode(announce = false)
         // v1.33: 화면 공유가 끊기면 진행 중인 캡처·프레임 대기도 함께 취소하고,
         // 더 이상 갱신할 수 없는 번역 상자·영역 선택 창이 화면에 남지 않게 정리합니다.
         gate.cancel()
@@ -418,13 +759,22 @@ class CaptureService : Service() {
         val state = bubbleState()
         floatButton?.state = state
         menuStateView?.let { chip ->
-            chip.text = FloatingUiSpec.statusLabel(state)
-            chip.setTextColor(MenuStyle.statusChipText(state))
+            // v1.34: 동영상 자동 번역 중에는 상태 칩에 '영상 자동 중'을 또렷하게 보여 줍니다.
+            val videoOn = videoAuto && state != FloatingUiSpec.BubbleState.WORKING
+            val shownState = if (videoOn) FloatingUiSpec.BubbleState.READY else state
+            chip.text = if (videoOn) VideoModeSetting.CHIP_LABEL else FloatingUiSpec.statusLabel(state)
+            chip.setTextColor(
+                if (videoOn) MenuStyle.statusChipText(FloatingUiSpec.BubbleState.READY)
+                else MenuStyle.statusChipText(state)
+            )
             chip.background = roundedBackground(
-                MenuStyle.statusChipBg(state), dp(10f), MenuStyle.statusChipStroke(state), dp(1f)
+                if (videoOn) 0x330D9488 else MenuStyle.statusChipBg(state),
+                dp(10f),
+                if (videoOn) 0x880D9488.toInt() else MenuStyle.statusChipStroke(state),
+                dp(1f)
             )
             chip.setCompoundDrawables(
-                statusDotDrawable(FloatingUiSpec.badgeColor(state), dpInt(7f), 0x66FFFFFF, dp(1f)),
+                statusDotDrawable(FloatingUiSpec.badgeColor(shownState), dpInt(7f), 0x66FFFFFF, dp(1f)),
                 null, null, null
             )
         }
@@ -580,6 +930,16 @@ class CaptureService : Service() {
         card.addView(recallRow())
         card.addView(historyRow())
         card.addView(toggleChipsRow())
+        // v1.34: 동영상 자동 번역 원탭 토글(영·중·일 자동 감지)
+        card.addView(menuRow(
+            MenuIconKind.VIDEO,
+            VideoModeSetting.MENU_LABEL,
+            tint = if (videoAuto) FloatingUiSpec.COL_READY else FloatingUiSpec.COL_SKY,
+            trailing = VideoModeSetting.toggleTrailing(videoAuto)
+        ) {
+            removeMenu()
+            if (videoAuto) stopVideoMode(announce = true) else startVideoMode(announce = true)
+        })
         card.addView(menuDivider())
         card.addView(menuRow(MenuIconKind.FULL, "전체 화면 번역") {
             removeMenu(); capture(null, force = true)
@@ -716,6 +1076,19 @@ class CaptureService : Service() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
+            // v1.34: 동영상 자동 번역 중 표시 — '영상 자동 중 · 영/중/일 감지'
+            val videoLine = VideoModeSetting.statusLine(videoAuto)
+            if (videoLine != null) {
+                addView(TextView(context).apply {
+                    text = videoLine
+                    setTextColor(0xFF7DF0BE.toInt())
+                    textSize = MenuStyle.CHIP_SP
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(0, dpInt(4f), 0, 0)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
         }
     }
 
@@ -1235,9 +1608,9 @@ class CaptureService : Service() {
         private val reader: ImageReader,
         private val freshReader: Boolean,
         private val hiddenAtNanos: Long,
+        private val policy: FrameCapturePolicy = FrameCapturePolicy(),
         private val onFrame: (Image?) -> Unit
     ) {
-        private val policy = FrameCapturePolicy()
         private val finished = AtomicBoolean(false)
 
         private val onImageAvailable =
@@ -1428,6 +1801,8 @@ class CaptureService : Service() {
         blockMode = false
         // v1.26: 새 요청 토큰. 이전 요청의 늦은 콜백은 이 토큰이 아니면 무시됩니다.
         val token = gate.begin()
+        // v1.34: 동영상 자동 번역 중이면 진행 중인 프레임 대기를 비켜 줍니다.
+        interruptVideoCycle()
         hideHistoryPanel()
         capturing = true
         armCaptureWatchdog()
@@ -1780,7 +2155,7 @@ class CaptureService : Service() {
 
         if (blockRequest) {
             mainHandler.post { if (gate.isCurrent(token)) showStatus("인식 중...") }
-            Translator.recognizeLines(target, config.sourceLang) { lines, ocrMs ->
+            Translator.recognizeLines(target, config.sourceLang, config.targetLang) { lines, ocrMs ->
                 // v1.27: 화면 맞춤 모드면 비트맵을 버리기 전에 블록별 배경·글자색을 샘플링합니다.
                 val styledLines = if (
                     OverlayStyleModes.isAdaptive(config.overlayStyle) && lines.isNotEmpty()
@@ -1874,7 +2249,7 @@ class CaptureService : Service() {
             }
         } else {
             mainHandler.post { if (gate.isCurrent(token)) showStatus("인식 중...") }
-            Translator.recognizeText(target, config.sourceLang) { text, ocrMs ->
+            Translator.recognizeText(target, config.sourceLang, config.targetLang) { text, ocrMs ->
                 runCatching { target.recycle() }
                 if (!gate.isCurrent(token)) return@recognizeText
                 if (text.isBlank()) {
@@ -2358,6 +2733,8 @@ class CaptureService : Service() {
      */
     private fun armMotionWatch() {
         stopMotionWatch()
+        // v1.34: 동영상 자동 번역 중에는 화면이 계속 움직이므로 움직임 숨김 감시를 켜지 않습니다.
+        if (videoAuto) return
         if (capturing || exiting) return
         val anchor = blockAnchorGrid ?: return
         if (blockWindows.isEmpty() && accessibilityOverlayView == null) return
@@ -2388,7 +2765,7 @@ class CaptureService : Service() {
     }
 
     private fun pollMotionFrame() {
-        if (!motionWatchActive || capturing || exiting) return
+        if (!motionWatchActive || capturing || exiting || videoAuto) return
         // 고정 중에는 프레임을 읽지도 않습니다(CPU·배터리 절약).
         if (pinned) return
         val reader = imageReader ?: return
@@ -3270,6 +3647,11 @@ class CaptureService : Service() {
     /** 플로팅 버튼·번역 상자·화면 공유를 모두 정리하고 서비스를 완전히 종료합니다. */
     private fun exitService() {
         exiting = true
+        mainHandler.removeCallbacks(videoTickRunnable)
+        mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+        if (videoAuto) stopVideoMode(announce = false)
+        videoGate.cancel()
+        cancelVideoWaiter()
         gate.cancel()
         cancelActiveFrameWaiter()
         mainHandler.removeCallbacks(captureTimeoutRunnable)
@@ -3316,6 +3698,11 @@ class CaptureService : Service() {
         exiting = true
         isRunning = false
         capturing = false
+        mainHandler.removeCallbacks(videoTickRunnable)
+        mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
+        if (videoAuto) stopVideoMode(announce = false)
+        videoGate.cancel()
+        cancelVideoWaiter()
         gate.cancel()
         cancelActiveFrameWaiter()
         mainHandler.removeCallbacks(captureTimeoutRunnable)

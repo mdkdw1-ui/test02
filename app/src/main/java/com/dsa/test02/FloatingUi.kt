@@ -25,15 +25,15 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.33"
-    const val VERSION_CODE = 133
+    const val VERSION_NAME = "1.34"
+    const val VERSION_CODE = 134
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
     const val HEADER_TITLE = NAME
     const val HEADER_SUBTITLE = "화면 글자 인식 + 자동 번역"
 
-    /** 메인 화면 제목: `My 화면번역 v1.33` */
+    /** 메인 화면 제목: `My 화면번역 v1.34` */
     fun titleWithVersion(): String = "$NAME v$VERSION_NAME"
 }
 
@@ -633,7 +633,7 @@ class TranslateBubbleView(context: Context) : View(context) {
 
 // -------------------------------------------------------------- menu icons
 
-enum class MenuIconKind { FULL, AREA, TEXT, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE }
+enum class MenuIconKind { FULL, AREA, TEXT, VIDEO, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE }
 
 /** 메뉴 줄 앞에 놓는 작은 선 아이콘(이모지·기본 버튼 대신 직접 그립니다). */
 class MenuIconView(context: Context) : View(context) {
@@ -698,6 +698,21 @@ class MenuIconView(context: Context) : View(context) {
                 glyph.color = color
                 glyph.textSize = s * 0.78f
                 canvas.drawText("文", cx, cy + s * 0.28f, glyph)
+            }
+            MenuIconKind.VIDEO -> {
+                // v1.34: 동그라미 안 재생 삼각형 — 동영상 자동 번역
+                val r = s * 0.32f
+                canvas.drawRoundRect(
+                    RectF(cx - r * 1.16f, cy - r * 0.82f, cx + r * 1.16f, cy + r * 0.82f),
+                    s * 0.14f, s * 0.14f, stroke
+                )
+                val path = Path().apply {
+                    moveTo(cx - s * 0.09f, cy - s * 0.17f)
+                    lineTo(cx - s * 0.09f, cy + s * 0.17f)
+                    lineTo(cx + s * 0.19f, cy)
+                    close()
+                }
+                canvas.drawPath(path, fill)
             }
             MenuIconKind.RECALL -> {
                 // 시계를 거꾸로 도는 화살표: 방금 번역 다시 보기

@@ -244,8 +244,69 @@ object SettingsPalette {
     val AI: Pair<Int, Int> = FloatingUiSpec.COL_VIOLET to FloatingUiSpec.COL_BLUE_DEEP
     val ADVANCED: Pair<Int, Int> = FloatingUiSpec.COL_AMBER to FloatingUiSpec.COL_ORANGE
     val TOOLS: Pair<Int, Int> = FloatingUiSpec.COL_BLUE_DEEP to FloatingUiSpec.COL_SKY
+    /** v1.34: 동영상 자동 번역 카드(틸 → 에메랄드 그린). */
+    val VIDEO: Pair<Int, Int> = FloatingUiSpec.COL_TEAL to FloatingUiSpec.COL_EMERALD
 
     val all: List<Pair<Int, Int>> = listOf(
-        LANGUAGE, ACCESSIBILITY, OVERLAY, ENGINE, AI, ADVANCED, TOOLS
+        LANGUAGE, ACCESSIBILITY, OVERLAY, VIDEO, ENGINE, AI, ADVANCED, TOOLS
     )
+}
+
+/**
+ * v1.34: 동영상 자동 번역 모드의 설정 화면·플로팅 메뉴 문구와 기본값.
+ *
+ * - 플로팅 메뉴의 한 줄 토글과 설정 화면 체크박스가 같은 SharedPreferences 키([KEY_VIDEO_AUTO])를 씁니다.
+ * - 영역은 [DEFAULT_AREA](전체 화면)가 기본이고, 원하면 하단 자막 영역(화면 아래 42%)으로 좁힙니다.
+ */
+object VideoModeSetting {
+    const val KEY_VIDEO_AUTO = "video_auto"
+    const val KEY_VIDEO_AREA = "video_area"
+
+    const val TITLE = "동영상 자동 번역"
+    const val SUBTITLE = "동영상을 보는 동안 0.7초마다 화면을 읽어 영·중·일 자막과 화면 글자를 자동으로 번역합니다."
+    const val ENABLE_LABEL = "동영상 자동 번역 켜기 (영·중·일 자동 감지)"
+    const val AREA_TITLE = "읽을 영역"
+
+    /** 플로팅 메뉴의 원탭 토글 줄 이름. */
+    const val MENU_LABEL = "동영상 자동 번역"
+
+    /** 플로팅 메뉴 헤더·상태 표시에 쓰는 켜짐 문구. */
+    const val STATUS_LINE = "영상 자동 중 · 영/중/일 감지"
+    const val CHIP_LABEL = "영상 자동 중"
+
+    /** 메뉴 토글 줄 오른쪽 표시. */
+    const val ON_LABEL = "켜짐"
+    const val OFF_LABEL = "꺼짐"
+
+    const val START_MESSAGE = "영상 자동 번역 켜짐 · 영/중/일 감지 · 0.7초마다"
+    const val STOP_MESSAGE = "영상 자동 번역 꺼짐"
+
+    const val AREA_FULL_LABEL = "전체 화면 (화면 글자 + 자막)"
+    const val AREA_SUBTITLE_LABEL = "하단 자막 영역 (화면 아래 42%)"
+
+    val areaModes: List<String> = VideoAutoPolicy.areaModes
+
+    fun normalizeArea(mode: String?): String = VideoAutoPolicy.normalizeArea(mode)
+
+    fun areaLabel(mode: String): String = when (normalizeArea(mode)) {
+        VideoAutoPolicy.AREA_SUBTITLE -> AREA_SUBTITLE_LABEL
+        else -> AREA_FULL_LABEL
+    }
+
+    fun indexOfArea(mode: String?): Int =
+        areaModes.indexOf(normalizeArea(mode)).coerceAtLeast(0)
+
+    fun areaDescription(mode: String): String = when (normalizeArea(mode)) {
+        VideoAutoPolicy.AREA_SUBTITLE ->
+            "화면 아래 42%만 읽어 자막 번역이 더 빠르고 가볍습니다. 위쪽에 뜨는 화면 글자는 읽지 않습니다."
+        else ->
+            "화면 전체를 읽어 동영상 속 간판·메시지 같은 화면 글자와 자막을 모두 번역합니다(기본)."
+    }
+
+    fun toggleTrailing(running: Boolean): String = if (running) ON_LABEL else OFF_LABEL
+
+    /** 동영상 자동 모드가 켜졌을 때만 보여 줄 상태 문구. 꺼져 있으면 null. */
+    fun statusLine(running: Boolean): String? = if (running) STATUS_LINE else null
+
+    fun startMessage(areaMode: String): String = "$START_MESSAGE · ${areaLabel(areaMode)}"
 }

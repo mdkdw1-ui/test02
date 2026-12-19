@@ -55,6 +55,9 @@ class MainActivity : Activity() {
     private lateinit var targetSpinner: Spinner
     private lateinit var engineSpinner: Spinner
     private lateinit var overlayStyleSpinner: Spinner
+    // v1.34: 동영상 자동 번역 설정
+    private lateinit var videoAreaSpinner: Spinner
+    private var videoUiReady = false
 
     // 상태 배너(히어로 카드)에서 갱신하는 뷰들
     private lateinit var heroEngineView: TextView
@@ -182,6 +185,63 @@ class MainActivity : Activity() {
         }
         overlayCard.addView(spinnerBox(overlayStyleSpinner))
         overlayCard.addView(overlayNote)
+
+        // ------------------------------------------------------------ 동영상 자동 번역 (v1.34)
+        val videoCard = addCard(
+            page,
+            VideoModeSetting.TITLE,
+            VideoModeSetting.SUBTITLE,
+            SettingsPalette.VIDEO
+        )
+        val videoNote = TextView(this).apply {
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(6f), 0, 0)
+            setLineSpacing(dp(2f), 1f)
+        }
+        fun refreshVideoNote() {
+            val on = prefs.getBoolean(VideoModeSetting.KEY_VIDEO_AUTO, false)
+            val area = VideoAutoPolicy.normalizeArea(
+                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA)
+            )
+            videoNote.text = (if (on) "지금 켜짐 · " else "지금 꺼짐 · ") +
+                VideoModeSetting.areaDescription(area) +
+                " 영·중·일을 자동으로 감지해 번역하며, 플로팅 메뉴의 '동영상 자동 번역' 줄로도 바로 켜고 끌 수 있습니다."
+        }
+        val videoCheck = CheckBox(this).apply {
+            text = VideoModeSetting.ENABLE_LABEL
+            isChecked = prefs.getBoolean(VideoModeSetting.KEY_VIDEO_AUTO, false)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+        }
+        videoCard.addView(videoCheck)
+        videoCard.addView(fieldLabel(VideoModeSetting.AREA_TITLE))
+        videoAreaSpinner = buildSpinner(
+            VideoModeSetting.areaModes,
+            { VideoModeSetting.areaLabel(it) },
+            VideoModeSetting.indexOfArea(
+                prefs.getString(VideoModeSetting.KEY_VIDEO_AREA, VideoAutoPolicy.DEFAULT_AREA).orEmpty()
+            )
+        )
+        videoAreaSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val area = VideoModeSetting.areaModes.getOrElse(position) { VideoAutoPolicy.DEFAULT_AREA }
+                prefs.edit().putString(VideoModeSetting.KEY_VIDEO_AREA, area).apply()
+                refreshVideoNote()
+                if (videoUiReady) notifyServiceRefresh()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        videoCard.addView(spinnerBox(videoAreaSpinner))
+        videoCard.addView(videoNote)
+        refreshVideoNote()
+        videoCheck.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(VideoModeSetting.KEY_VIDEO_AUTO, checked).apply()
+            refreshVideoNote()
+            if (videoUiReady) notifyServiceRefresh()
+        }
 
         // ------------------------------------------------------------ 엔진
         val engineCard = addCard(
@@ -326,6 +386,7 @@ class MainActivity : Activity() {
             isFillViewport = true
             addView(page)
         })
+        videoUiReady = true
         refreshStatus()
         // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
         handler.postDelayed({ checkPermissionsOnLaunch() }, 400)
@@ -672,6 +733,16 @@ class MainActivity : Activity() {
             OverlayStyleModes.ADAPTIVE
         }
 
+    /** v1.34: 설정을 바꾸면 실행 중인 서비스(동영상 자동 번역 스위치·영역)에 바로 반영합니다. */
+    private fun notifyServiceRefresh() {
+        if (!CaptureService.isRunning) return
+        runCatching {
+            startService(
+                Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_REFRESH)
+            )
+        }
+    }
+
     /** 스피너를 바꾸면 카드 상태와 설정을 바로 반영합니다. */
     private fun persistOnSelect(): AdapterView.OnItemSelectedListener =
         object : AdapterView.OnItemSelectedListener {
@@ -857,6 +928,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // v1.34: 설정 화면이 앞에 있을 때는 동영상 자동 번역이 이 화면을 읽지 않게 합니다.
+        isVisible = true
         refreshStatus()
         // 다른 앱 위에 표시 권한 화면에서 돌아온 경우에만 다음 권한(화면 공유)으로
         // 이어갑니다. 화면 공유를 거부한 뒤 돌아올 때 다시 묻지 않습니다.
@@ -868,6 +941,11 @@ class MainActivity : Activity() {
                 if (!isFinishing && !isDestroyed) requestCapture()
             }, 400)
         }
+    }
+
+    override fun onPause() {
+        isVisible = false
+        super.onPause()
     }
 
     private fun requestCapture() {
@@ -935,6 +1013,10 @@ class MainActivity : Activity() {
     companion object {
         const val REQUEST_CAPTURE = 1001
         const val EXTRA_REQUEST_CAPTURE = "com.dsa.test02.EXTRA_REQUEST_CAPTURE"
+
+        /** v1.34: 설정 화면이 앞에 떠 있는지(동영상 자동 번역이 자기 화면을 읽지 않도록). */
+        @Volatile
+        var isVisible: Boolean = false
     }
 
     /** 현재 선택한 언어·엔진으로 짧은 문장을 번역해 동작을 확인합니다. */

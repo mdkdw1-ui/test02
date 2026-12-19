@@ -12,6 +12,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.atomic.AtomicInteger
 
 object ProjectionHolder {
     var projection: MediaProjection? = null
@@ -45,7 +46,8 @@ data class RawLine(
  *
  * - 인식기 4개(중국어·일본어·한국어·라틴)를 프로세스에 하나씩만 만들어 재사용하고,
  * - 설정한 원문 언어([LanguageCatalog.ocrKind])에 맞는 인식기만 돌립니다.
- *   '자동'이면 중국어 → 일본어 → 한국어 → 라틴 순서로 하나씩 시도해 결과가 나오면 멈춥니다.
+ *   v1.34: '자동'이면 중국어·일본어·한국어·라틴 인식기를 **모두 병렬로** 돌려
+ *   [AutoOcrPolicy] 로 겹치는 후보를 합치고 영·중·일을 판별합니다(섞인 자막 대응).
  * - 아주 큰 화면만 [OcrInputPolicy]로 줄여 인식한 뒤 좌표를 원본으로 되돌리고,
  * - 번역은 [TranslationClient]가 캐시·병렬로 처리해 들어오는 대로 알려 줍니다.
  */
@@ -91,9 +93,18 @@ object Translator {
 
     // ---------------------------------------------------------------- OCR
 
+    /** '자동'일 때 함께 돌리는 인식기 순서(인식기 종류는 [recognizersFor] 와 같은 순서). */
+    private val autoKinds: List<LanguageCatalog.OcrKind> = listOf(
+        LanguageCatalog.OcrKind.CHINESE,
+        LanguageCatalog.OcrKind.JAPANESE,
+        LanguageCatalog.OcrKind.KOREAN,
+        LanguageCatalog.OcrKind.LATIN
+    )
+
     fun recognizeLines(
         bitmap: Bitmap,
         sourceLang: String,
+        targetLang: String = LanguageCatalog.KO,
         onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit
     ) {
         val started = SystemClock.elapsedRealtime()
@@ -104,9 +115,9 @@ object Translator {
             bitmap
         }
         val candidates = recognizersFor(sourceLang)
-        tryRecognize(candidates, 0, InputImage.fromBitmap(input, 0)) { text ->
+        val image = InputImage.fromBitmap(input, 0)
+        fun finish(lines: List<RawLine>) {
             if (input !== bitmap) input.recycle()
-            val lines = toLines(text)
             val mapped = if (plan.isScaled) {
                 fun scaleRect(rect: Rect) = Rect(
                     (rect.left * plan.scaleX).toInt(),
@@ -127,13 +138,94 @@ object Translator {
             }
             onDone(mapped, SystemClock.elapsedRealtime() - started)
         }
+        if (LanguageCatalog.ocrKind(sourceLang) == LanguageCatalog.OcrKind.AUTO) {
+            // v1.34: 영·중·일이 섞인 화면을 놓치지 않게 네 인식기를 모두 돌려 합칩니다.
+            recognizeAuto(candidates, autoKinds, image, targetLang) { lines -> finish(lines) }
+        } else {
+            tryRecognize(candidates, 0, image) { text -> finish(toLines(text)) }
+        }
+    }
+
+    /**
+     * v1.34: '자동' 모드 — 중국어·일본어·한국어·라틴 인식기를 모두 돌린 뒤
+     * [AutoOcrPolicy.select] 로 겹치는 후보를 하나만 남기고 타겟 언어·노이즈를 걸러 돌려줍니다.
+     * 모든 인식기가 끝나야 한 번 부릅니다.
+     */
+    private fun recognizeAuto(
+        candidates: List<TextRecognizer>,
+        kinds: List<LanguageCatalog.OcrKind>,
+        image: InputImage,
+        targetLang: String,
+        onDone: (List<RawLine>) -> Unit
+    ) {
+        val total = candidates.size
+        if (total == 0) {
+            onDone(emptyList())
+            return
+        }
+        val texts = arrayOfNulls<Text>(total)
+        val remaining = AtomicInteger(total)
+        fun finish() {
+            if (remaining.decrementAndGet() != 0) return
+            val flat = ArrayList<RawLine>()
+            val flatKinds = ArrayList<LanguageCatalog.OcrKind>()
+            for (i in 0 until total) {
+                val lines = toLines(texts[i])
+                val kind = kinds.getOrElse(i) { LanguageCatalog.OcrKind.AUTO }
+                for (line in lines) {
+                    flat.add(line)
+                    flatKinds.add(kind)
+                }
+            }
+            val policyCandidates = flat.mapIndexed { index, line ->
+                AutoOcrPolicy.Candidate(
+                    id = index,
+                    text = line.text,
+                    left = line.rect.left,
+                    top = line.rect.top,
+                    right = line.rect.right,
+                    bottom = line.rect.bottom,
+                    kind = flatKinds[index]
+                )
+            }
+            val picked = AutoOcrPolicy.select(policyCandidates, targetLang)
+            onDone(picked.map { flat[it.id] })
+        }
+        for (i in 0 until total) {
+            var settled = false
+            val task = runCatching { candidates[i].process(image) }.getOrNull()
+            if (task == null) {
+                finish()
+                continue
+            }
+            task.addOnSuccessListener { text ->
+                if (!settled) {
+                    settled = true
+                    texts[i] = text
+                    finish()
+                }
+            }.addOnFailureListener {
+                if (!settled) {
+                    settled = true
+                    finish()
+                }
+            }
+        }
     }
 
     fun recognizeText(
         bitmap: Bitmap,
         sourceLang: String,
+        targetLang: String = LanguageCatalog.KO,
         onDone: (text: String, elapsedMs: Long) -> Unit
     ) {
+        if (LanguageCatalog.ocrKind(sourceLang) == LanguageCatalog.OcrKind.AUTO) {
+            // v1.34: 자동은 병합된 줄을 줄바꿈으로 이어 전체 화면 번역문을 만듭니다.
+            recognizeLines(bitmap, sourceLang, targetLang) { lines, elapsed ->
+                onDone(lines.joinToString("\n") { it.text }, elapsed)
+            }
+            return
+        }
         val started = SystemClock.elapsedRealtime()
         val plan = OcrInputPolicy.target(bitmap.width, bitmap.height)
         val input = if (plan.isScaled) {
