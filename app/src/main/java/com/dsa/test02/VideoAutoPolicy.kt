@@ -21,6 +21,9 @@ package com.dsa.test02
 object VideoAutoPolicy {
     const val AREA_FULL = "full"
     const val AREA_SUBTITLE = "subtitle"
+    /** v1.36: 사용자가 화면에서 드래그해 지정한 네모 영역만 자동 감시합니다. */
+    const val AREA_CUSTOM = "custom"
+    /** 설정 화면 드롭다운에 보이는 두 선택지(전체 화면 / 하단 자막 42%). 지정 영역은 플로팅 메뉴에서 고릅니다. */
     val areaModes: List<String> = listOf(AREA_FULL, AREA_SUBTITLE)
 
     /** v1.35 기본 영역: 하단 자막 영역(화면 아래 42%). OCR 픽셀량을 절반 이하로 줄여 반응이 빠릅니다. */
@@ -53,10 +56,17 @@ object VideoAutoPolicy {
     /** v1.35: Sticky 인식기가 이 횟수만큼 연달아 성공하면 다음 회차는 3종 모두 확인합니다. */
     const val STICKY_PROBE_EVERY = 6
 
-    /** 저장값이 없거나 알 수 없는 값이면 v1.35 기본값(하단 자막 영역)으로 읽습니다. */
+    /**
+     * 저장값이 없거나 알 수 없는 값이면 v1.35 기본값(하단 자막 영역)으로 읽습니다.
+     * v1.36: 사용자가 드래그해 지정한 영역([AREA_CUSTOM])은 그대로 유지합니다.
+     */
     fun normalizeArea(mode: String?): String {
         val value = mode?.trim()?.lowercase()
-        return if (value == AREA_FULL) AREA_FULL else DEFAULT_AREA
+        return when (value) {
+            AREA_FULL -> AREA_FULL
+            AREA_CUSTOM -> AREA_CUSTOM
+            else -> DEFAULT_AREA
+        }
     }
 
     fun areaOrDefault(mode: String?): String = normalizeArea(mode)

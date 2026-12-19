@@ -61,12 +61,9 @@ object AiTranslation {
 
     fun isConfigured(key: String): Boolean = key.trim().isNotEmpty()
 
-    fun languageName(code: String): String = when (LanguageCatalog.normalizeSource(code)) {
-        LanguageCatalog.KO -> "Korean"
-        LanguageCatalog.ZH -> "Simplified Chinese"
-        LanguageCatalog.JA -> "Japanese"
-        LanguageCatalog.EN -> "English"
-        else -> "Korean"
+    fun languageName(code: String): String = when (val normalized = LanguageCatalog.normalizeSource(code)) {
+        LanguageCatalog.AUTO -> "Korean"
+        else -> LanguageCatalog.englishName(normalized)
     }
 
     /** 모델에게 주는 지시문. 화면 자막이라 번역문만 돌려받도록 합니다. */

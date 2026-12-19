@@ -58,6 +58,14 @@ class MainActivity : Activity() {
     // v1.34: 동영상 자동 번역 설정
     private lateinit var videoAreaSpinner: Spinner
     private var videoUiReady = false
+    // v1.36: 외형(테마·불투명도·글자 크기·원문 함께·자동 읽기)
+    private lateinit var themeSpinner: Spinner
+    private lateinit var opacitySpinner: Spinner
+    private lateinit var fontScaleSpinner: Spinner
+    private lateinit var bilingualCheck: CheckBox
+    private lateinit var autoSpeakCheck: CheckBox
+    private lateinit var appearanceNote: TextView
+    private var appearanceUiReady = false
 
     // 상태 배너(히어로 카드)에서 갱신하는 뷰들
     private lateinit var heroEngineView: TextView
@@ -236,12 +244,105 @@ class MainActivity : Activity() {
         }
         videoCard.addView(spinnerBox(videoAreaSpinner))
         videoCard.addView(videoNote)
+        videoCard.addView(TextView(this).apply {
+            text = "지정 영역 자동 번역: 플로팅 메뉴의 ‘지정 영역 자동 번역’을 누른 뒤 화면에서 원하는 네모를 드래그하면 그 영역만 0.3초마다 다시 번역합니다."
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(8f), 0, 0)
+            setLineSpacing(dp(2f), 1f)
+        })
         refreshVideoNote()
         videoCheck.setOnCheckedChangeListener { _, checked ->
             prefs.edit().putBoolean(VideoModeSetting.KEY_VIDEO_AUTO, checked).apply()
             refreshVideoNote()
             if (videoUiReady) notifyServiceRefresh()
         }
+
+        // ------------------------------------------------------------ 외형 · 글자 · 원문 함께 (v1.36)
+        val initialAppearance = AppearanceStore.load(prefs)
+        val appearanceCard = addCard(
+            page,
+            AppearanceSetting.TITLE,
+            AppearanceSetting.SUBTITLE,
+            SettingsPalette.APPEARANCE
+        )
+        appearanceNote = TextView(this).apply {
+            text = AppearanceSetting.description(initialAppearance)
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(6f), 0, 0)
+            setLineSpacing(dp(2f), 1f)
+        }
+        fun currentAppearance(): OverlayAppearance = OverlayAppearance(
+            theme = AppearanceSetting.themes.getOrElse(themeSpinner.selectedItemPosition) { OverlayThemes.GLASS },
+            bgOpacity = AppearanceSetting.opacityOptions.getOrElse(opacitySpinner.selectedItemPosition) { 100 },
+            fontScale = AppearanceSetting.fontScaleOptions.getOrElse(fontScaleSpinner.selectedItemPosition) { 100 },
+            bilingual = bilingualCheck.isChecked,
+            autoSpeak = autoSpeakCheck.isChecked
+        ).normalized()
+        fun saveAppearance() {
+            if (!appearanceUiReady) return
+            runCatching {
+                val appearance = currentAppearance()
+                AppearanceStore.save(prefs, appearance)
+                appearanceNote.text = AppearanceSetting.description(appearance)
+                notifyServiceRefresh()
+            }
+        }
+        appearanceCard.addView(fieldLabel(AppearanceSetting.THEME_LABEL))
+        themeSpinner = buildSpinner(
+            AppearanceSetting.themes,
+            { AppearanceSetting.themeLabel(it) },
+            AppearanceSetting.indexOfTheme(initialAppearance.theme)
+        )
+        themeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { saveAppearance() }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        appearanceCard.addView(spinnerBox(themeSpinner))
+        appearanceCard.addView(fieldLabel(AppearanceSetting.OPACITY_LABEL))
+        opacitySpinner = buildSpinner(
+            AppearanceSetting.opacityOptions,
+            { AppearanceSetting.opacityLabel(it) },
+            AppearanceSetting.indexOfOpacity(initialAppearance.bgOpacity)
+        )
+        opacitySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { saveAppearance() }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        appearanceCard.addView(spinnerBox(opacitySpinner))
+        appearanceCard.addView(fieldLabel(AppearanceSetting.FONT_LABEL))
+        fontScaleSpinner = buildSpinner(
+            AppearanceSetting.fontScaleOptions,
+            { AppearanceSetting.fontScaleLabel(it) },
+            AppearanceSetting.indexOfFontScale(initialAppearance.fontScale)
+        )
+        fontScaleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { saveAppearance() }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        appearanceCard.addView(spinnerBox(fontScaleSpinner))
+        bilingualCheck = CheckBox(this).apply {
+            text = AppearanceSetting.BILINGUAL_LABEL
+            isChecked = initialAppearance.bilingual
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+            setPadding(0, dpInt(8f), 0, 0)
+        }
+        bilingualCheck.setOnCheckedChangeListener { _, _ -> saveAppearance() }
+        appearanceCard.addView(bilingualCheck)
+        autoSpeakCheck = CheckBox(this).apply {
+            text = AppearanceSetting.AUTO_SPEAK_LABEL
+            isChecked = initialAppearance.autoSpeak
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+        }
+        autoSpeakCheck.setOnCheckedChangeListener { _, _ -> saveAppearance() }
+        appearanceCard.addView(autoSpeakCheck)
+        appearanceCard.addView(appearanceNote)
+        appearanceUiReady = true
 
         // ------------------------------------------------------------ 엔진
         val engineCard = addCard(
@@ -429,7 +530,28 @@ class MainActivity : Activity() {
             text = AppBrand.HEADER_SUBTITLE
             textSize = SettingsLayoutSpec.HERO_SUB_SP
             setTextColor(0xD9FFFFFF.toInt())
-            setPadding(0, dpInt(4f), 0, dpInt(14f))
+            setPadding(0, dpInt(4f), 0, dpInt(10f))
+        })
+        // v1.36: 기능 요약 알약 칩 한 줄(지정 영역 · 원문 함께/TTS · 다국어)
+        hero.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dpInt(14f))
+            val chips = listOf("지정 영역", "TTS · 원문", "다국어 18")
+            chips.forEachIndexed { index, label ->
+                addView(TextView(context).apply {
+                    text = label
+                    textSize = 10.5f
+                    maxLines = 1
+                    isSingleLine = true
+                    setTextColor(0xE6FFFFFF.toInt())
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dpInt(9f), dpInt(4f), dpInt(9f), dpInt(4f))
+                    background = roundedBackground(0x26FFFFFF, dp(11f), 0x40FFFFFF, dp(1f))
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (index > 0) marginStart = dpInt(6f)
+                })
+            }
         })
 
         // 상태 패널: 그라데이션 위에서 글자가 더 또렷하도록 어두운 반투명 유리 패널

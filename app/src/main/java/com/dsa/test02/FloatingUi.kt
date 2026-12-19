@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -25,8 +26,8 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.35"
-    const val VERSION_CODE = 135
+    const val VERSION_NAME = "1.36"
+    const val VERSION_CODE = 136
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
@@ -171,6 +172,98 @@ object FloatingUiSpec {
         BubbleState.WORKING -> "번역 중"
         BubbleState.IDLE -> "대기"
     }
+}
+
+/**
+ * v1.36: 플로팅 버블 가장자리 도킹·접기 규칙(순수 코틀린).
+ *
+ * 참고 오픈소스: `ciddwd/overlay-translator`·`Arimacose/ScreenTranslation` 의
+ * 가장자리로 붙는 플로팅 버블. 드래그를 놓으면 가까운 왼쪽/오른쪽 가장자리로 붙고,
+ * 접으면 화면 옆에 얇은 손잡이(탭)로 줄어번 영상을 가리지 않습니다. 손잡이를 누르면 원래 크기로 펴집니다.
+ */
+object BubbleDockPolicy {
+    enum class Edge { LEFT, RIGHT }
+
+    /** 접혔을 때의 손잡이 크기(dp). */
+    const val COLLAPSED_WIDTH_DP = 26
+
+    /** 접혔을 때의 손잡이 높이(dp). */
+    const val COLLAPSED_HEIGHT_DP = 56
+
+    /** 가장자리로 미끄러지는 애니메이션 시간(ms). */
+    const val DOCK_ANIM_MS = 190L
+
+    /** 버블 중심이 화면 왼쪽 절반 안이면 왼쪽 가장자리, 아니면 오른쪽 가장자리. */
+    fun nearestEdge(x: Int, viewWidth: Int, screenWidth: Int): Edge =
+        if (x + viewWidth / 2 < screenWidth / 2) Edge.LEFT else Edge.RIGHT
+
+    /** 지정한 가장자리에 붙인 상태로 화면 안에 자른 위치. */
+    fun dockPosition(
+        edge: Edge,
+        y: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int
+    ): FloatingUiSpec.Position {
+        val maxY = (screenHeight - viewHeight - marginPx).coerceAtLeast(marginPx)
+        val ny = y.coerceIn(marginPx, maxY)
+        val maxX = (screenWidth - viewWidth - marginPx).coerceAtLeast(marginPx)
+        val nx = when (edge) {
+            Edge.LEFT -> marginPx
+            Edge.RIGHT -> maxX
+        }
+        return FloatingUiSpec.Position(nx, ny)
+    }
+
+    /** 지금 위치에서 가까운 가장자리로 붙인 위치. */
+    fun dockFrom(
+        x: Int,
+        y: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int
+    ): FloatingUiSpec.Position =
+        dockPosition(
+            nearestEdge(x, viewWidth, screenWidth), y, viewWidth, viewHeight,
+            screenWidth, screenHeight, marginPx
+        )
+
+    /** 접힌 손잡이 위치 — 가장자리에 바싹 붙입니다(여백 없음). */
+    fun collapsePosition(
+        edge: Edge,
+        y: Int,
+        collapsedWidthPx: Int,
+        collapsedHeightPx: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int
+    ): FloatingUiSpec.Position {
+        val maxY = (screenHeight - collapsedHeightPx - marginPx).coerceAtLeast(0)
+        val ny = y.coerceIn(0, maxY)
+        val nx = when (edge) {
+            Edge.LEFT -> 0
+            Edge.RIGHT -> (screenWidth - collapsedWidthPx).coerceAtLeast(0)
+        }
+        return FloatingUiSpec.Position(nx, ny)
+    }
+
+    /** 접힌 손잡이를 눌렀을 때 원래 버블 크기로 펴질 위치(가장자리에 붙은 상태). */
+    fun expandPosition(
+        edge: Edge,
+        y: Int,
+        bubbleSizePx: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int
+    ): FloatingUiSpec.Position =
+        dockPosition(edge, y, bubbleSizePx, bubbleSizePx, screenWidth, screenHeight, marginPx)
+
+    /** 접힌 상태알파(주위를 덜 가리도록 살짝 투명). */
+    const val COLLAPSED_ALPHA = 0.92f
 }
 
 /**
@@ -509,6 +602,22 @@ class TranslateBubbleView(context: Context) : View(context) {
             invalidate()
         }
 
+    /** v1.36: 가장자리 손잡이로 접힌 상태. */
+    var collapsed: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
+    /** v1.36: 접힌 손잡이가 화면 오른쪽 가장자리에 붙어 있는지(화살표 방향). */
+    var dockRight: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private fun startSpin() {
         postInvalidateOnAnimation()
     }
@@ -541,6 +650,10 @@ class TranslateBubbleView(context: Context) : View(context) {
         if (size <= 0f) return
         val cx = width / 2f
         val cy = height / 2f
+        if (collapsed) {
+            drawCollapsedTab(canvas, cx, cy)
+            return
+        }
         val haloPad = size * 0.10f
         val r = size / 2f - haloPad
 
@@ -629,11 +742,56 @@ class TranslateBubbleView(context: Context) : View(context) {
         super.setPressed(pressed)
         invalidate()
     }
+
+    /**
+     * v1.36: 접힌 가장자리 손잡이 — 화면 옆에 붙는 얇은 그라데이션 알약.
+     * 화면 안쪽(왼쪽 가장자리면 `›`, 오른쪽 가장자리면 `‹`)을 향하는 화살표와 상태 점을 그립니다.
+     */
+    private fun drawCollapsedTab(canvas: Canvas, cx: Float, cy: Float) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val rect = RectF(0f, 0f, w, h)
+        // 그림자
+        circlePaint.shader = null
+        circlePaint.color = 0x33000000
+        canvas.drawRoundRect(RectF(1f, 2f, w + 1f, h + 2f), w * 0.5f, w * 0.5f, circlePaint)
+        // 그라데이션 본체
+        cardPaint.shader = LinearGradient(
+            0f, 0f, w, h,
+            FloatingUiSpec.COL_INDIGO, FloatingUiSpec.COL_SKY, Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, w * 0.5f, w * 0.5f, cardPaint)
+        cardPaint.shader = null
+        // 안쪽 하이라이트 테두리
+        rimPaint.strokeWidth = w * 0.06f
+        canvas.drawRoundRect(
+            RectF(1f, 1f, w - 1f, h - 1f), (w - 2f) * 0.5f, (w - 2f) * 0.5f, rimPaint
+        )
+        // 상태 점 (위쪽)
+        badgePaint.color = FloatingUiSpec.badgeColor(state)
+        canvas.drawCircle(cx, h * 0.2f, w * 0.13f, badgePaint)
+        // 화살표(가운데 아래)
+        val dir = if (dockRight) -1f else 1f
+        val arrow = Path().apply {
+            moveTo(cx - dir * w * 0.14f, cy - h * 0.02f)
+            lineTo(cx + dir * w * 0.14f, cy + h * 0.09f)
+            lineTo(cx - dir * w * 0.14f, cy + h * 0.20f)
+        }
+        spinnerPaint.strokeWidth = w * 0.11f
+        canvas.drawPath(arrow, spinnerPaint)
+        if (state == FloatingUiSpec.BubbleState.WORKING && isAttachedToWindow && windowVisibility == View.VISIBLE) {
+            postInvalidateOnAnimation()
+        }
+    }
 }
 
 // -------------------------------------------------------------- menu icons
 
-enum class MenuIconKind { FULL, AREA, TEXT, VIDEO, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE }
+enum class MenuIconKind {
+    FULL, AREA, TEXT, VIDEO, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE,
+    // v1.36: 지정 영역 자동 번역 · 읽어주기(TTS) · 단어장/메모 · 버블 접기
+    CUSTOM_REGION, SPEAK, BOOK, COLLAPSE
+}
 
 /** 메뉴 줄 앞에 놓는 작은 선 아이콘(이모지·기본 버튼 대신 직접 그립니다). */
 class MenuIconView(context: Context) : View(context) {
@@ -792,6 +950,68 @@ class MenuIconView(context: Context) : View(context) {
                 val d = s * 0.24f
                 canvas.drawLine(cx - d, cy - d, cx + d, cy + d, stroke)
                 canvas.drawLine(cx + d, cy - d, cx - d, cy + d, stroke)
+            }
+            MenuIconKind.CUSTOM_REGION -> {
+                // v1.36: 점선 느낌의 네모 + 안쪽 십자(지정 영역 자동 번역)
+                val inset = s * 0.17f
+                val l = cx - s / 2 + inset
+                val r = cx + s / 2 - inset
+                val t = cy - s / 2 + inset
+                val b = cy + s / 2 - inset
+                val corner = s * 0.16f
+                val dash = stroke.apply { pathEffect = DashPathEffect(floatArrayOf(s * 0.10f, s * 0.08f), 0f) }
+                canvas.drawRoundRect(RectF(l, t, r, b), corner, corner, dash)
+                dash.pathEffect = null
+                canvas.drawLine(cx, cy - s * 0.12f, cx, cy + s * 0.12f, stroke)
+                canvas.drawLine(cx - s * 0.12f, cy, cx + s * 0.12f, cy, stroke)
+            }
+            MenuIconKind.SPEAK -> {
+                // v1.36: 스피커 + 소리 파동(번역 읽어주기)
+                val left = cx - s * 0.30f
+                val box = Path().apply {
+                    moveTo(left, cy - s * 0.09f)
+                    lineTo(cx - s * 0.12f, cy - s * 0.09f)
+                    lineTo(cx + s * 0.04f, cy - s * 0.24f)
+                    lineTo(cx + s * 0.04f, cy + s * 0.24f)
+                    lineTo(cx - s * 0.12f, cy + s * 0.09f)
+                    lineTo(left, cy + s * 0.09f)
+                    close()
+                }
+                canvas.drawPath(box, stroke)
+                val rr = s * 0.12f
+                canvas.drawArc(
+                    RectF(cx + s * 0.02f - rr, cy - rr, cx + s * 0.02f + rr, cy + rr),
+                    -55f, 110f, false, stroke
+                )
+                val rr2 = s * 0.24f
+                canvas.drawArc(
+                    RectF(cx - s * 0.02f - rr2 + s * 0.12f, cy - rr2, cx - s * 0.02f + rr2 + s * 0.12f, cy + rr2),
+                    -55f, 110f, false, stroke
+                )
+            }
+            MenuIconKind.BOOK -> {
+                // v1.36: 펼친 책 두 쪽(단어장·메모)
+                val w = s * 0.30f
+                val h = s * 0.36f
+                canvas.drawRoundRect(
+                    RectF(cx - w, cy - h * 0.5f, cx - s * 0.03f, cy + h * 0.6f),
+                    s * 0.05f, s * 0.05f, stroke
+                )
+                canvas.drawRoundRect(
+                    RectF(cx + s * 0.03f, cy - h * 0.5f, cx + w, cy + h * 0.6f),
+                    s * 0.05f, s * 0.05f, stroke
+                )
+                canvas.drawLine(cx, cy - h * 0.56f, cx, cy + h * 0.68f, stroke)
+            }
+            MenuIconKind.COLLAPSE -> {
+                // v1.36: 옆 가장자리로 접기 — 세로 막대 + 안쪽을 향하는 화살표
+                canvas.drawLine(cx - s * 0.30f, cy - s * 0.30f, cx - s * 0.30f, cy + s * 0.30f, stroke)
+                val arrow = Path().apply {
+                    moveTo(cx + s * 0.20f, cy - s * 0.18f)
+                    lineTo(cx - s * 0.06f, cy)
+                    lineTo(cx + s * 0.20f, cy + s * 0.18f)
+                }
+                canvas.drawPath(arrow, stroke)
             }
         }
     }

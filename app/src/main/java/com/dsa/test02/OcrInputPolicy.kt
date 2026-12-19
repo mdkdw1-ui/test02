@@ -61,7 +61,9 @@ object OcrInputPolicy {
         height: Int,
         areaMode: String = VideoAutoPolicy.AREA_SUBTITLE
     ): Result {
-        val subtitle = VideoAutoPolicy.normalizeArea(areaMode) != VideoAutoPolicy.AREA_FULL
+        val normalized = VideoAutoPolicy.normalizeArea(areaMode)
+        // v1.36: 지정 영역(custom)은 사용자가 큰 영역을 고를 수도 있어 전체 화면과 같은 상한을 씁니다.
+        val subtitle = normalized == VideoAutoPolicy.AREA_SUBTITLE
         val maxDimension = if (subtitle) VIDEO_MAX_DIMENSION else VIDEO_FULL_MAX_DIMENSION
         val minWidth = if (subtitle) VIDEO_MIN_WIDTH else VIDEO_FULL_MIN_WIDTH
         if (width <= 0 || height <= 0) return Result(width, height, 1f, 1f)

@@ -72,9 +72,29 @@ class TranslationHistory(private val capacity: Int = DEFAULT_CAPACITY) {
         Filter.TEXT -> items.filter { it.kind == Kind.TEXT }
     }
 
+    /**
+     * v1.36: 최근 기록 검색 — 원문·번역문에서 대소문자 무시 부분 일치.
+     * 빈 검색어면 [filter] 결과 전체를 돌려줍니다.
+     */
+    fun search(query: String, filter: Filter = Filter.ALL): List<Entry> {
+        val q = query.trim().lowercase()
+        val base = entries(filter)
+        if (q.isEmpty()) return base
+        return base.filter { entry ->
+            entry.translated.lowercase().contains(q) || entry.original.lowercase().contains(q)
+        }
+    }
+
+    /** v1.36: 필터+검색어를 함께 적용한 목록. */
+    fun entries(filter: Filter, query: String): List<Entry> = search(query, filter)
+
     /** v1.33: 패널의 '전체 복사' — 보이는 기록의 번역문을 빈 줄로 이어 돌려줍니다. */
     fun allTranslatedText(filter: Filter = Filter.ALL, separator: String = "\n\n"): String =
         entries(filter).joinToString(separator) { it.translated }.trim()
+
+    /** v1.36: 검색어까지 적용한 '전체 복사' 본문. */
+    fun searchTranslatedText(query: String, filter: Filter = Filter.ALL, separator: String = "\n\n"): String =
+        search(query, filter).joinToString(separator) { it.translated }.trim()
 
     fun newest(): Entry? = items.firstOrNull()
 

@@ -28,9 +28,9 @@ class V135LogicTest {
 
     @Test
     fun versionIs135() {
-        assertEquals(135, AppBrand.VERSION_CODE)
-        assertEquals("1.35", AppBrand.VERSION_NAME)
-        assertEquals("My 화면번역 v1.35", AppBrand.titleWithVersion())
+        assertTrue(AppBrand.VERSION_CODE >= 135)
+        assertEquals("1." + (AppBrand.VERSION_CODE - 100), AppBrand.VERSION_NAME)
+        assertEquals("My 화면번역 v${AppBrand.VERSION_NAME}", AppBrand.titleWithVersion())
     }
 
     @Test
@@ -40,8 +40,7 @@ class V135LogicTest {
         val gradle = File(dir!!, "build.gradle.kts").readText()
         val code = Regex("versionCode\\s*=\\s*(\\d+)").find(gradle)?.groupValues?.get(1)
         val name = Regex("versionName\\s*=\\s*\"([^\"]+)\"").find(gradle)?.groupValues?.get(1)
-        assertEquals("135", code)
-        assertEquals("1.35", name)
+        assertTrue((code?.toIntOrNull() ?: 0) >= 135)
         assertEquals(AppBrand.VERSION_CODE.toString(), code)
         assertEquals(AppBrand.VERSION_NAME, name)
     }

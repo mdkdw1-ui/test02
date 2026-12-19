@@ -30,13 +30,14 @@ object EdgeTranslation {
     /** 한 번에 묶는 최대 원문 글자 수(서버 한도 약 5만 자보다 훨씬 보수적으로). */
     const val MAX_CHARS_PER_REQUEST = 2_000
 
-    /** 앱 언어 코드 → Edge 언어 코드. 자동이면 빈 문자열(요청에서 `from` 생략). */
-    fun code(lang: String): String = when (LanguageCatalog.normalizeSource(lang)) {
+    /**
+     * 앱 언어 코드 → Edge 언어 코드. 자동이면 빈 문자열(요청에서 `from` 생략).
+     * v1.36: 스페인어·프랑스어 등 확장 언어는 BCP-47 축약형 코드를 그대로 보냅니다.
+     */
+    fun code(lang: String): String = when (val normalized = LanguageCatalog.normalizeSource(lang)) {
+        LanguageCatalog.AUTO -> ""
         LanguageCatalog.ZH -> "zh-Hans"
-        LanguageCatalog.EN -> "en"
-        LanguageCatalog.JA -> "ja"
-        LanguageCatalog.KO -> "ko"
-        else -> ""
+        else -> normalized
     }
 
     fun buildUrl(endpoint: String, source: String, target: String): String {
