@@ -3840,6 +3840,9 @@ class CaptureService : Service() {
         for (block in blocks) {
             val rect = block.rect
             if (rect.width() <= 0 || rect.height() <= 0) continue
+            // v1.38: 빈 번역문이나 OCR 깨짐 노이즈 원문은 번역 상자로 그리지 않습니다(동영상 자막 덮음 방지).
+            if (block.translated.isBlank()) continue
+            if (AutoOcrPolicy.isLikelyOcrNoise(block.original)) continue
             val item = if (adaptiveMode) {
                 addAdaptiveItem(block, blocks, widthPx, appearance)
             } else {

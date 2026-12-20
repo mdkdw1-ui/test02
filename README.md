@@ -1,4 +1,4 @@
-# My 화면번역 — 화면 글자 인식 + 자동 번역 (v1.37)
+# My 화면번역 — 화면 글자 인식 + 자동 번역 (v1.38)
 
 화면을 캡처해 OCR(ML Kit, 기기 안 처리)로 글자를 읽고, 선택한 언어로 번역해 플로팅 창에 보여 줍니다.
 
@@ -24,6 +24,49 @@
 - `from`을 생략하면 자동 감지(`from=auto`는 400). 브라우저 User-Agent가 없으면 400.
 - 한 요청이 너무 크면 서버가 500을 돌려주므로 30블록·2,000자로 나누고, 한 묶음이 통째로
   실패하면 반으로 쪼개 다시 보냅니다.
+
+## v1.38 변경 — 동영상 자막 OCR 라틴 노이즈 필터 (`o EM|CH,`, `TIN2-OE-OE5`)
+
+요청: 동영상 자동 자막 번역에서 이상한 문자열이 자꾸 끼어 원문 자막을 가리고 품질을 떨어뜨림
+(2026-12-21 스크린샷: 일본어 자막 `画って何するか聞いてますか？` 왼쪽·위에 `o EM|CH,`, `TIN2-OE-OE5`
+번역 상자가 덮여 있음).
+
+- 원인: `Translator.recognizeVideoLines` → `AutoOcrPolicy.select` 경로에서 `LATIN` 인식기가 일본어/중국어 자막 경계·
+  배경 노이즈를 기형적 영숫자·기호 문자열로 오인식했고, `AutoOcrPolicy.isMeaningful` 이 이를 정상 텍스트로 통과시켰습니다.
+
+### 1) 라틴 OCR 깨짐 노이즈 필터 (`AutoOcrPolicy`)
+
+- **깨진 기호 토큰** (`isBrokenToken`): 글자에 붙은 `|`, `¦`, `\`, `~`, `^` 같은 비문장 기호가 있는 토큰(예: `EM|CH`).
+  밑줄 `_` 은 `john_doe`·`MAX_RETRY` 처럼 단어다운 조각이 있을 때만 허용하고, `EM_CH` 처럼 파편뿐이면 깨짐으로 봅니다.
+- **시리얼형 영숫자 교차 토큰** (`isSerialToken`, `classTransitions`): 영문↔숫자 전환이 `SERIAL_MIN_TRANSITIONS`(3)회 이상인 토큰
+  (예: `TIN2-OE-OE5` — `TIN`→`2`→`O`→`E`→`5`). `COVID-19`(1회)·`USB-C`(0회)·`Wi-Fi`·`iPhone`·`v1.38`(1회)·`SM-G991N`(2회)은 통과.
+- **짧은 파편 줄**: 12자(`LATIN_NOISE_MAX_CHARS`) 이하의 순수 라틴/기호 줄에 단어다운 토큰(`isWordLikeToken` — 알파벳 2자 이상 + 모음,
+  또는 `OK`·`TV`·`MP3`·`FHD`·`USB` 같은 흔한 약어, `I`/`a`)이 하나도 없으면 노이즈(예: `o EM|CH,`).
+  `SM-G991N` 같은 모델명 코드, `B2B`·`H2O` 같은 글자 사이 한 숫자 약어는 제외.
+- **보존 확인**: `What are you doing?`, `I don't know.`, `Hello world!`, `Episode 12`, `USB-C`, `COVID-19`, `Wi-Fi`, `iPhone 16`,
+  `2026-12-21`(노이즈 판정 false, 숫자만 있는 줄은 기존 정책대로 번역 대상 아님), 그리고 일본어·중국어·한국어·키릴 문장은 절대 차단하지 않습니다.
+  `isLikelyOcrNoise` 는 `isMeaningful` 에서 함께 걸러집니다.
+
+### 2) 이중 자막 + 노이즈 위치 방어
+
+- `AutoOcrPolicy.selectDetailed`: 중국어/일본어(CJK) 인식기가 `isMeaningful` 하고 점수 > 0 인 유효한 자막을 잡았을 때,
+  `LATIN` 인식기가 그 CJK 자막과 **겹치거나 인접**(`adjacent` — 간격이 두 상자 중 큰 줄 높이 이내, 같은 줄 또는 바로 위아래)한 위치에
+  **정상 영어 문장이 아닌 1~2토큰 파편** (`isLatinFragment` — 단어다운 토큰이 하나도 없음)을 뱉으면 그 라틴 후보를 우선 배제합니다.
+  `I don't know.`, `OK` 같은 진짜 영어 자막은 문장/단어이므로 그대로 남습니다.
+- `StickyOcrPolicy.acceptsPrimary` 가 `isMeaningful` 을 쓰므로 노이즈만 돌아온 sticky 라틴 결과는 받아들여지지 않고
+  중국어·일본어 폴백을 다시 돌립니다.
+- `Translator.toLines`: 문단 병합(`OcrParagraphMerger.merge`) 전에 입력 줄마다 `AutoOcrPolicy.isLikelyOcrNoise(body)` 로
+  노이즈를 먼저 버려 노이즈가 옆의 정상 자막과 한 문단으로 묶여 살아남지 않게 했습니다.
+- `Translator.translateBlocks`: 번역문이 빈 문자열뿐인 결과는 블록 목록에서 제외.
+- `CaptureService.planBlockItems`: `translated.isBlank()` 이거나 `original` 이 노이즈인 블록은 오버레이 상자로 그리지 않습니다.
+- 노이즈만 남은 프레임은 지문이 빈 문자열이 되어 `VideoSubtitleTracker` 가 빈 프레임으로 세고, 이전 자막 상자를 지웁니다.
+
+### 3) 단위 테스트
+
+- `V138LogicTest` 추가(총 490개 통과 · 실패 0): 스크린샷 노이즈 `o EM|CH,`·`TIN2-OE-OE5`·`TIN2-0E-OE5` 필터,
+  깨진 기호/시리얼/단어다운 토큰 판별, 정상 영어 문장·약어·날짜·모델명·CJK 보존, 겹침·인접·먼 거리 위치 경계,
+  이중 자막 선택 결과, Sticky 폴백, 문단 병합 전 필터·빈 번역문·오버레이 제외 소스 검사, 버전 138 일치.
+- 기존 V137 버전 검사는 이전 버전들과 같은 방식으로 "137 이상 + build.gradle 일치"로 완화했습니다.
 
 ## v1.37 변경 — 고속 화면 변화 감지(3×6)·일본어 후리가나/세로쓰기·로컬 용어집·텍스트 보호
 

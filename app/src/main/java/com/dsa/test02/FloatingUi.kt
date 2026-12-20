@@ -26,8 +26,8 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.37"
-    const val VERSION_CODE = 137
+    const val VERSION_NAME = "1.38"
+    const val VERSION_CODE = 138
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"

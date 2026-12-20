@@ -481,7 +481,9 @@ object Translator {
             if (lines.isEmpty()) {
                 val box = block.boundingBox
                 val body = block.text.trim()
-                if (box != null && body.isNotEmpty() && box.height() >= 6 && box.width() >= 6) {
+                if (box != null && body.isNotEmpty() && box.height() >= 6 && box.width() >= 6 &&
+                    !AutoOcrPolicy.isLikelyOcrNoise(body)
+                ) {
                     input.add(
                         OcrParagraphMerger.Line(
                             body, box.left, box.top, box.right, box.bottom, blockIndex
@@ -495,6 +497,9 @@ object Translator {
                 val body = line.text.trim()
                 if (body.isEmpty()) continue
                 if (box.width() < 6 || box.height() < 6) continue
+                // v1.38: 문단으로 합치기 전에 라틴 OCR 깨짐 노이즈 줄(예: `TIN2-OE-OE5`, `o EM|CH,`)을 먼저 버립니다.
+                // 그래야 노이즈가 옆의 정상 자막과 한 문단으로 묶여 살아남지 않습니다.
+                if (AutoOcrPolicy.isLikelyOcrNoise(body)) continue
                 input.add(
                     OcrParagraphMerger.Line(
                         body, box.left, box.top, box.right, box.bottom, blockIndex
@@ -558,6 +563,8 @@ object Translator {
             val out = ArrayList<TranslatedBlock>(lines.size)
             for (index in lines.indices) {
                 val translated = results[index] ?: continue
+                // v1.38: 빈 번역문은 오버레이 상자로 그리지 않습니다.
+                if (translated.isBlank()) continue
                 out.add(
                     TranslatedBlock(
                         lines[index].rect,
