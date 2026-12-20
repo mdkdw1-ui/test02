@@ -219,6 +219,12 @@ class CaptureService : Service() {
     /** v1.35: 자막 영역 초경량 밝기 변화 감지 상태(안 바뀐 프레임은 비트맵·OCR 생략). */
     private val videoDelta = SubtitleChangeDetector()
 
+    /**
+     * v1.37: `Image.Plane[0]` 바이트 버퍼에서 직접 읽는 3×6 그리드 고속 변화 감지.
+     * 비트맵을 만들기 전에 정지 화면(동영상 일시정지 등)을 걸러 비트맵 생성·OCR을 건너뜁니다.
+     */
+    private val videoFrameMotion = FrameMotionTracker()
+
     /** v1.34: 새 자막마다 세대를 올려 옛 자막의 늦은 번역 결과가 화면을 덮지 않게 합니다. */
     private val videoGate = RequestGate()
 
@@ -277,6 +283,9 @@ class CaptureService : Service() {
         memoBook = MemoBook.decode(prefs.getString(KEY_MEMO_BOOK, null))
         customRegion = AutoRegionPolicy.parse(prefs.getString(AutoRegionPolicy.KEY_CUSTOM_REGION, null))
         appearance = AppearanceStore.load(prefs)
+        // v1.37: 기기 안 용어집과 일본어 OCR 후처리 옵션을 읽어 둡니다.
+        GlossaryStore.sync(prefs)
+        Translator.ocrOptions = OcrSetting.loadOptions(prefs)
         // v1.30: 접근성 서비스가 켜지고/꺼질 때 번역 상자를 그 모드에 맞게 다시 그립니다.
         TranslationAccessibilityService.setStateListener(accessibilityStateListener)
     }
@@ -381,6 +390,10 @@ class CaptureService : Service() {
         ProjectionHolder.config = TranslationConfigStore.load(
             getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
         )
+        // v1.37: 설정 화면에서 바꾼 용어집·OCR 후처리 옵션을 바로 반영합니다(ACTION_REFRESH 포함).
+        val refreshPrefs = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
+        GlossaryStore.sync(refreshPrefs)
+        Translator.ocrOptions = OcrSetting.loadOptions(refreshPrefs)
         if (intent?.action == ACTION_REFRESH && !videoFrameHidden) {
             floatButton?.visibility = View.VISIBLE
         }
@@ -429,6 +442,7 @@ class CaptureService : Service() {
             customRegion = wantedRegion
             videoDelta.reset()
             videoSticky.reset()
+            videoFrameMotion.reset()
         }
         if (wanted && ProjectionHolder.projection != null) {
             if (!videoAuto) startVideoMode(announce = false)
@@ -459,6 +473,7 @@ class CaptureService : Service() {
         videoTracker.reset()
         videoSticky.reset()
         videoDelta.reset()
+        videoFrameMotion.reset()
         videoGate.cancel()
         lastVideoBlocks = emptyList()
         saveVideoPref(true)
@@ -496,6 +511,7 @@ class CaptureService : Service() {
         videoTracker.reset()
         videoSticky.reset()
         videoDelta.reset()
+        videoFrameMotion.reset()
         lastVideoBlocks = emptyList()
         // 끄면 번역 상자·상태를 즉시 정리합니다.
         clearBlocks()
@@ -533,6 +549,7 @@ class CaptureService : Service() {
         videoOcrBusy = false
         // 수동 캡처 뒤 돌아오면 첫 프레임은 화면 비교 없이 바로 OCR합니다.
         videoDelta.reset()
+        videoFrameMotion.reset()
     }
 
     /** 한 주기: 오버레이를 잠깐 숨기고 프레임 한 장을 기다립니다(프레임은 16~50ms 안에 옵니다). */
@@ -559,6 +576,7 @@ class CaptureService : Service() {
             customRegion = loadedRegion
             videoDelta.reset()
             videoSticky.reset()
+            videoFrameMotion.reset()
         }
         mainHandler.post {
             if (!videoAuto || exiting || session != videoSession) {
@@ -665,6 +683,21 @@ class CaptureService : Service() {
         val regionHeight = (cropFrame?.height ?: (frameHeight - topFrame))
             .coerceIn(1, (frameHeight - topFrame).coerceAtLeast(1))
         val customCrop = cropMode == VideoAutoPolicy.AREA_CUSTOM && cropFrame != null
+
+        // v1.37: 비트맵을 만들기 전에 Image.Plane[0] 바이트 버퍼에서 3×6 그리드 평균 밝기를
+        // 직접 읽어 직전 OCR 프레임과 비교합니다. 정지 화면(동영상 일시정지 등)이면 여기서
+        // 비트맵 생성·OCR을 통째로 건너뜁니다. 수동 번역 버튼은 이 경로를 쓰지 않고 항상 실행됩니다.
+        val motionSignature = runCatching {
+            frameMotionSignature(image, topFrame, regionHeight, leftFrame, regionWidth)
+        }.getOrNull()
+        val motion = videoFrameMotion.evaluate(motionSignature, regionWidth, regionHeight)
+        if (!FrameMotionTracker.needsOcr(motion)) {
+            runCatching { image.close() }
+            videoFrameHidden = false
+            mainHandler.post { restoreVideoOverlays() }
+            videoOcrBusy = false
+            return
+        }
 
         // 1) 초경량 변화 감지: 자막 영역 표본 → 32×12 셀 평균 밝기.
         val cells = runCatching {
@@ -2278,6 +2311,31 @@ class CaptureService : Service() {
             }
         }
         return out
+    }
+
+    /**
+     * v1.37: Image.Plane[0] 바이트 버퍼에서 직접 [FrameMotionPolicy] 의 3×6 그리드 밝기
+     * 시그니처를 읽습니다. Buffer 위치는 건드리지 않는 절대 읽기입니다.
+     */
+    private fun frameMotionSignature(
+        image: Image,
+        topRow: Int,
+        rows: Int,
+        leftColumn: Int,
+        columnsWidth: Int
+    ): IntArray? {
+        val plane = image.planes.firstOrNull() ?: return null
+        return FrameMotionPolicy.signatureFromPlane(
+            buffer = plane.buffer,
+            width = image.width,
+            height = image.height,
+            rowStride = plane.rowStride,
+            pixelStride = plane.pixelStride,
+            top = topRow,
+            rows = rows,
+            left = leftColumn,
+            columnsWidth = columnsWidth
+        )
     }
 
     /**

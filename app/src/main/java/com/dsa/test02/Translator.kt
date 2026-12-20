@@ -87,6 +87,13 @@ object Translator {
     @Volatile
     private var preloaded = false
 
+    /**
+     * v1.37: OCR 후처리 옵션(일본어 후리가나 필터·세로쓰기 문단 병합).
+     * 설정 화면의 값([OcrSetting.loadOptions])을 [CaptureService]가 서비스 시작·설정 갱신 때 넣습니다.
+     */
+    @Volatile
+    var ocrOptions: OcrParagraphMerger.Options = OcrParagraphMerger.Options()
+
     /** 서비스가 뜰 때 미리 모델을 올려 첫 캡처의 지연을 줄입니다. 한 번만 실행합니다. */
     fun preload() {
         if (preloaded) return
@@ -464,6 +471,7 @@ object Translator {
     /**
      * v1.29: ML Kit `TextBlock`/`Line` 목록을 [OcrParagraphMerger] 로 문단 단위로 병합합니다.
      * 병합된 줄은 합집합 rect 와 개별 줄 상자(sourceRects)를 함께 들고 나갑니다.
+     * v1.37: 일본어 후리가나 필터·세로쓰기 문단 병합 옵션([ocrOptions])을 적용합니다.
      */
     internal fun toLines(text: Text?): List<RawLine> {
         if (text == null) return emptyList()
@@ -495,7 +503,7 @@ object Translator {
             }
         }
         val out = ArrayList<RawLine>()
-        for (paragraph in OcrParagraphMerger.merge(input)) {
+        for (paragraph in OcrParagraphMerger.merge(input, ocrOptions)) {
             val sources = if (paragraph.parts.size > 1) {
                 paragraph.parts.map { part -> Rect(part.left, part.top, part.right, part.bottom) }
             } else {
@@ -591,7 +599,12 @@ object Translator {
         }
     }
 
-    /** 전체 화면 글자를 한 번에 번역합니다(조각내어 순서대로). */
+    /**
+     * 전체 화면 글자를 한 번에 번역합니다(조각내어 순서대로).
+     * v1.37: 원문 전체를 먼저 [TextProtectionPolicy] 로 보호(URL·숫자·날짜·용어집)한 뒤
+     * 그 마스킹 문자열을 조각내어 번역하고, 마지막에 한 번에 원복합니다. 그래서 조각 경계가
+     * URL·플레이스홀더 한가운데를 갈라도 보호가 깨지지 않습니다.
+     */
     fun translateText(
         text: String,
         config: TranslationConfig,
@@ -599,16 +612,30 @@ object Translator {
     ) {
         val started = SystemClock.elapsedRealtime()
         Thread({
-            val chunks = TextChunker.chunk(text)
+            if (LanguageCatalog.resolveSource(config.sourceLang, text) == config.targetLang) {
+                onDone(text, SystemClock.elapsedRealtime() - started)
+                return@Thread
+            }
+            val glossary = if (GlossaryHolder.enabled) GlossaryHolder.glossary else null
+            val prepared = TextProtectionPolicy.prepare(text, glossary)
+            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            val chunks = mergeOpenPlaceholderChunks(TextChunker.chunk(prepared.masked))
             val builder = StringBuilder()
             var failed = 0
+            var attempted = 0
             for (chunk in chunks) {
                 val trimmed = chunk.trim()
                 if (trimmed.isEmpty()) {
                     builder.append(chunk)
                     continue
                 }
-                val translated = TranslationClient.translate(trimmed, config)
+                if (!TextProtectionPolicy.containsTranslatableLetters(chunk, prepared.marker)) {
+                    // 플레이스홀더뿐인 조각은 번역 요청 없이 그대로 둡니다(마지막 원복에서 값이 채워짐).
+                    builder.append(chunk)
+                    continue
+                }
+                attempted++
+                val translated = TranslationClient.requestMasked(trimmed, config, source)
                 if (translated == null) {
                     failed++
                     builder.append(chunk)
@@ -616,12 +643,35 @@ object Translator {
                     builder.append(translated)
                 }
             }
-            val body = if (failed == chunks.size && chunks.isNotEmpty()) {
+            val body = if (attempted > 0 && failed == attempted) {
                 "번역 서버 연결 실패\n\n$text"
             } else {
-                builder.toString()
+                TextProtectionPolicy.restore(builder.toString(), prepared).text
             }
             onDone(body, SystemClock.elapsedRealtime() - started)
         }, "translate-full").start()
+    }
+
+    /** v1.37: 조각 경계가 플레이스홀더 한가운데를 갈랐으면 다음 조각과 이어 붙입니다. */
+    private fun mergeOpenPlaceholderChunks(chunks: List<String>): List<String> {
+        if (chunks.size <= 1) return chunks
+        val merged = ArrayList<String>(chunks.size)
+        for (chunk in chunks) {
+            if (merged.isNotEmpty() && endsWithOpenPlaceholder(merged[merged.size - 1])) {
+                merged[merged.size - 1] = merged[merged.size - 1] + chunk
+            } else {
+                merged.add(chunk)
+            }
+        }
+        return merged
+    }
+
+    private fun endsWithOpenPlaceholder(text: String): Boolean {
+        if (text.length > 512) {
+            // 450자 조각 + 플레이스홀더 몇 개를 넘어설 정도로 이어진 경우는 더 붙이지 않습니다.
+            return false
+        }
+        val tail = text.takeLast(16)
+        return Regex("\\[[\\[#\\s0-9]*$").containsMatchIn(tail)
     }
 }

@@ -1,5 +1,7 @@
 package com.dsa.test02
 
+import android.content.SharedPreferences
+
 /**
  * v1.26: 설정 화면 상단의 **상태 배너** 규칙.
  *
@@ -248,9 +250,13 @@ object SettingsPalette {
     val VIDEO: Pair<Int, Int> = FloatingUiSpec.COL_TEAL to FloatingUiSpec.COL_EMERALD
     /** v1.36: 외형(테마·불투명도·글자·원문 함께) 카드. */
     val APPEARANCE: Pair<Int, Int> = FloatingUiSpec.COL_MAGENTA to FloatingUiSpec.COL_VIOLET
+    /** v1.37: 용어집 카드. */
+    val GLOSSARY: Pair<Int, Int> = FloatingUiSpec.COL_EMERALD to FloatingUiSpec.COL_TEAL
+    /** v1.37: 일본어 OCR 후처리 카드. */
+    val OCR: Pair<Int, Int> = FloatingUiSpec.COL_INDIGO to FloatingUiSpec.COL_VIOLET
 
     val all: List<Pair<Int, Int>> = listOf(
-        LANGUAGE, ACCESSIBILITY, OVERLAY, VIDEO, APPEARANCE, ENGINE, AI, ADVANCED, TOOLS
+        LANGUAGE, ACCESSIBILITY, OVERLAY, VIDEO, APPEARANCE, OCR, GLOSSARY, ENGINE, AI, ADVANCED, TOOLS
     )
 }
 
@@ -368,4 +374,71 @@ object AppearanceSetting {
         OverlayAppearancePolicy.summary(appearance) +
             " · 화면 맞춤 모드는 원문이 비치지 않도록 항상 100% 불투명을 유지하며, " +
             "불투명도·테마는 다크 카드에 적용됩니다."
+}
+
+/**
+ * v1.37: 설정 화면의 '일본어 OCR 후처리' 카드 문구와 기본값.
+ *
+ * - 후리가나 필터: 본문보다 현저히 작고 인접한 한자 블록에 붙은 가나 전용 블록을 걸러
+ *   중복 번역을 줄입니다.
+ * - 세로쓰기 문단 병합: 높이 > 너비인 CJK 열들을 오른쪽→왼쪽 읽기 순서로 합칩니다.
+ * 두 옵션 모두 기본 켬이며, 잘못 걸러지는 화면이 있으면 설정에서 끌 수 있습니다.
+ */
+object OcrSetting {
+    const val KEY_FURIGANA_FILTER = "ocr_furigana_filter_v137"
+    const val KEY_VERTICAL_MERGE = "ocr_vertical_merge_v137"
+
+    const val TITLE = "일본어 OCR 후처리"
+    const val SUBTITLE = "일본어 화면의 작은 후리가나(주음) 중복 번역을 걸러내고, 세로쓰기 문단을 오른쪽→왼쪽 읽기 순서로 합칩니다."
+    const val FURIGANA_LABEL = "후리가나(작은 주음) 거르기"
+    const val VERTICAL_LABEL = "세로쓰기 문단을 읽는 순서대로 병합"
+
+    fun loadOptions(furigana: Boolean, vertical: Boolean): OcrParagraphMerger.Options =
+        OcrParagraphMerger.Options(filterFurigana = furigana, mergeVertical = vertical)
+
+    fun loadOptions(prefs: SharedPreferences): OcrParagraphMerger.Options = OcrParagraphMerger.Options(
+        filterFurigana = prefs.getBoolean(KEY_FURIGANA_FILTER, true),
+        mergeVertical = prefs.getBoolean(KEY_VERTICAL_MERGE, true)
+    )
+
+    fun summary(options: OcrParagraphMerger.Options): String {
+        val parts = ArrayList<String>(2)
+        parts.add(if (options.filterFurigana) "후리가나 필터 켬" else "후리가나 필터 끔")
+        parts.add(if (options.mergeVertical) "세로쓰기 병합 켬" else "세로쓰기 병합 끔")
+        return parts.joinToString(" · ")
+    }
+}
+
+/**
+ * v1.37: 설정 화면의 '용어집' 카드 문구.
+ */
+object GlossarySetting {
+    const val TITLE = "용어집 (고유명사 고정 번역)"
+    const val SUBTITLE = "게임·고유명사 용어를 원문 → 고정 번역어로 등록하면 번역기가 달라도 항상 같은 말로 바꿔 줍니다(기기 안 저장 · 무료)."
+    const val ENABLE_LABEL = "용어집 사용"
+    const val SOURCE_LABEL = "원문 용어"
+    const val SOURCE_HINT = "예: 原神, Genshin"
+    const val TARGET_LABEL = "고정 번역어"
+    const val TARGET_HINT = "예: 원신"
+    const val ADD_LABEL = "추가 / 수정"
+    const val CLEAR_LABEL = "입력 지우기"
+    const val EDIT_LABEL = "수정"
+    const val DELETE_LABEL = "삭제"
+    const val LIST_LABEL = "등록된 용어"
+    const val BULK_LABEL = "텍스트 / JSON 일괄 관리"
+    const val BULK_HINT = "한 줄에 하나씩 원문=번역 (JSON 배열도 가능)"
+    const val FILL_LABEL = "현재 목록 채우기"
+    const val APPLY_LABEL = "일괄 적용"
+    const val EMPTY_TEXT = "등록된 용어가 없습니다. 위에 원문과 고정 번역어를 넣어 추가하세요."
+
+    fun summary(count: Int, enabled: Boolean): String =
+        if (count <= 0) "등록된 용어 0개"
+        else "등록된 용어 ${count}개 · ${if (enabled) "사용 중" else "꺼짐"}"
+
+    fun savedMessage(source: String, target: String): String =
+        "용어집에 저장했습니다: $source → $target"
+
+    fun deletedMessage(source: String): String = "용어집에서 삭제했습니다: $source"
+
+    fun appliedMessage(count: Int): String = "용어집 ${count}개를 적용했습니다."
 }

@@ -344,6 +344,215 @@ class MainActivity : Activity() {
         appearanceCard.addView(appearanceNote)
         appearanceUiReady = true
 
+        // ------------------------------------------------------------ 일본어 OCR 후처리 (v1.37)
+        val ocrCard = addCard(
+            page,
+            OcrSetting.TITLE,
+            OcrSetting.SUBTITLE,
+            SettingsPalette.OCR
+        )
+        val ocrNote = TextView(this).apply {
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(6f), 0, 0)
+            setLineSpacing(dp(2f), 1f)
+        }
+        val furiganaCheck = CheckBox(this).apply {
+            text = OcrSetting.FURIGANA_LABEL
+            isChecked = prefs.getBoolean(OcrSetting.KEY_FURIGANA_FILTER, true)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+        }
+        val verticalCheck = CheckBox(this).apply {
+            text = OcrSetting.VERTICAL_LABEL
+            isChecked = prefs.getBoolean(OcrSetting.KEY_VERTICAL_MERGE, true)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+        }
+        fun refreshOcrNote() {
+            ocrNote.text = OcrSetting.summary(
+                OcrSetting.loadOptions(furiganaCheck.isChecked, verticalCheck.isChecked)
+            ) + " · 후리가나는 본문보다 현저히 작은 가나 전용 블록만 걸러 한국어·영어·중국어 문장은 건드리지 않습니다."
+        }
+        fun saveOcrOptions() {
+            prefs.edit()
+                .putBoolean(OcrSetting.KEY_FURIGANA_FILTER, furiganaCheck.isChecked)
+                .putBoolean(OcrSetting.KEY_VERTICAL_MERGE, verticalCheck.isChecked)
+                .apply()
+            Translator.ocrOptions = OcrSetting.loadOptions(furiganaCheck.isChecked, verticalCheck.isChecked)
+            refreshOcrNote()
+            notifyServiceRefresh()
+        }
+        furiganaCheck.setOnCheckedChangeListener { _, _ -> saveOcrOptions() }
+        verticalCheck.setOnCheckedChangeListener { _, _ -> saveOcrOptions() }
+        ocrCard.addView(furiganaCheck)
+        ocrCard.addView(verticalCheck)
+        refreshOcrNote()
+        ocrCard.addView(ocrNote)
+
+        // ------------------------------------------------------------ 용어집 (v1.37)
+        var glossary = GlossaryStore.load(prefs)
+        val glossaryCard = addCard(
+            page,
+            GlossarySetting.TITLE,
+            GlossarySetting.SUBTITLE,
+            SettingsPalette.GLOSSARY
+        )
+        val glossaryEnableCheck = CheckBox(this).apply {
+            text = GlossarySetting.ENABLE_LABEL
+            isChecked = prefs.getBoolean(GlossaryStore.KEY_GLOSSARY_ENABLED, true)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            buttonTintList = ColorStateList.valueOf(SettingsLayoutSpec.ACCENT)
+        }
+        val glossaryNote = TextView(this).apply {
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTextColor(SettingsLayoutSpec.SUBTITLE)
+            setPadding(0, dpInt(4f), 0, dpInt(4f))
+            setLineSpacing(dp(2f), 1f)
+        }
+        val glossarySourceView = textField(GlossarySetting.SOURCE_HINT, "")
+        val glossaryTargetView = textField(GlossarySetting.TARGET_HINT, "")
+        val glossaryListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val glossaryBulkView = EditText(this).apply {
+            hint = GlossarySetting.BULK_HINT
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            setTextColor(SettingsLayoutSpec.TITLE)
+            setHintTextColor(SettingsLayoutSpec.SUBTITLE)
+            setSingleLine(false)
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            background = fieldBackground(focused = false)
+            setPadding(dpInt(12f), dpInt(11f), dpInt(12f), dpInt(11f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpInt(6f) }
+            setOnFocusChangeListener { view, hasFocus ->
+                view.background = fieldBackground(hasFocus)
+            }
+        }
+        fun refreshGlossaryUi() {
+            glossaryNote.text = GlossarySetting.summary(glossary.size, glossaryEnableCheck.isChecked)
+            glossaryListContainer.removeAllViews()
+            if (glossary.isEmpty) {
+                glossaryListContainer.addView(TextView(this).apply {
+                    text = GlossarySetting.EMPTY_TEXT
+                    textSize = SettingsLayoutSpec.CAPTION_SP
+                    setTextColor(SettingsLayoutSpec.SUBTITLE)
+                    setPadding(0, dpInt(6f), 0, dpInt(6f))
+                })
+            } else {
+                glossary.entries().forEachIndexed { index, entry ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dpInt(4f), 0, dpInt(4f))
+                    }
+                    val label = TextView(this).apply {
+                        text = entry.display()
+                        textSize = SettingsLayoutSpec.CARD_BODY_SP
+                        setTextColor(SettingsLayoutSpec.TITLE)
+                        setPadding(0, dpInt(6f), 0, dpInt(6f))
+                        isClickable = true
+                        contentDescription = "${entry.source} → ${entry.target} 수정"
+                        setOnClickListener {
+                            glossarySourceView.setText(entry.source)
+                            glossaryTargetView.setText(entry.target)
+                            glossarySourceView.setSelection(glossarySourceView.text.length)
+                        }
+                    }
+                    row.addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(smallActionLabel(GlossarySetting.EDIT_LABEL, SettingsLayoutSpec.ACCENT) {
+                        glossarySourceView.setText(entry.source)
+                        glossaryTargetView.setText(entry.target)
+                        glossaryTargetView.setSelection(glossaryTargetView.text.length)
+                        glossaryNote.text = GlossarySetting.savedMessage(entry.source, entry.target)
+                    })
+                    row.addView(smallActionLabel(GlossarySetting.DELETE_LABEL, FloatingUiSpec.COL_CORAL) {
+                        val source = entry.source
+                        glossary.removeAt(index)
+                        GlossaryStore.save(prefs, glossary, glossaryEnableCheck.isChecked)
+                        refreshGlossaryUi()
+                        notifyServiceRefresh()
+                        glossaryNote.text = GlossarySetting.deletedMessage(source)
+                    })
+                    glossaryListContainer.addView(row)
+                }
+            }
+        }
+        fun applyGlossaryBulk() {
+            val body = glossaryBulkView.text.toString()
+            val parsed = Glossary.fromText(body)
+            if (parsed.isEmpty && body.isNotBlank()) {
+                glossaryNote.text = "읽을 수 있는 용어가 없습니다. '원문=번역' 한 줄씩 넣어 주세요."
+                return
+            }
+            glossary = parsed
+            GlossaryStore.save(prefs, glossary, glossaryEnableCheck.isChecked)
+            refreshGlossaryUi()
+            notifyServiceRefresh()
+            glossaryNote.text = GlossarySetting.appliedMessage(glossary.size)
+        }
+        glossaryEnableCheck.setOnCheckedChangeListener { _, checked ->
+            GlossaryStore.save(prefs, glossary, checked)
+            refreshGlossaryUi()
+            notifyServiceRefresh()
+        }
+        glossaryCard.addView(glossaryEnableCheck)
+        glossaryCard.addView(fieldLabel(GlossarySetting.SOURCE_LABEL))
+        glossaryCard.addView(glossarySourceView)
+        glossaryCard.addView(fieldLabel(GlossarySetting.TARGET_LABEL))
+        glossaryCard.addView(glossaryTargetView)
+        glossaryCard.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpInt(10f), 0, 0)
+            addView(actionPill(GlossarySetting.ADD_LABEL, primary = true) {
+                val entry = glossary.put(
+                    glossarySourceView.text.toString(),
+                    glossaryTargetView.text.toString()
+                )
+                if (entry == null) {
+                    glossaryNote.text = "원문 용어와 고정 번역어를 모두 입력해 주세요."
+                } else {
+                    GlossaryStore.save(prefs, glossary, glossaryEnableCheck.isChecked)
+                    refreshGlossaryUi()
+                    notifyServiceRefresh()
+                    glossaryNote.text = GlossarySetting.savedMessage(entry.source, entry.target)
+                }
+            }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f))
+            addView(actionPill(GlossarySetting.CLEAR_LABEL, primary = false) {
+                glossarySourceView.setText("")
+                glossaryTargetView.setText("")
+            }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f).apply {
+                marginStart = dpInt(8f)
+            })
+        })
+        glossaryCard.addView(glossaryNote)
+        glossaryCard.addView(fieldLabel(GlossarySetting.LIST_LABEL))
+        glossaryCard.addView(glossaryListContainer)
+        glossaryCard.addView(fieldLabel(GlossarySetting.BULK_LABEL))
+        glossaryCard.addView(glossaryBulkView)
+        glossaryCard.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpInt(10f), 0, 0)
+            addView(actionPill(GlossarySetting.FILL_LABEL, primary = false) {
+                glossaryBulkView.setText(glossary.exportText())
+                glossaryBulkView.setSelection(glossaryBulkView.text.length)
+            }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f))
+            addView(actionPill(GlossarySetting.APPLY_LABEL, primary = true) {
+                applyGlossaryBulk()
+            }, LinearLayout.LayoutParams(0, dpInt(SettingsLayoutSpec.BUTTON_HEIGHT_DP.toFloat()), 1f).apply {
+                marginStart = dpInt(8f)
+            })
+        })
+        GlossaryHolder.update(glossary, glossaryEnableCheck.isChecked)
+        refreshGlossaryUi()
+
         // ------------------------------------------------------------ 엔진
         val engineCard = addCard(
             page,
@@ -536,7 +745,7 @@ class MainActivity : Activity() {
         hero.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dpInt(14f))
-            val chips = listOf("지정 영역", "TTS · 원문", "다국어 18")
+            val chips = listOf("3×6 고속감지", "후리가나 · 용어집", "다국어 18")
             chips.forEachIndexed { index, label ->
                 addView(TextView(context).apply {
                     text = label
@@ -740,6 +949,48 @@ class MainActivity : Activity() {
         GradientDrawable.Orientation.TOP_BOTTOM,
         intArrayOf(0xFFF7F9FE.toInt(), 0xFFEDF2FB.toInt())
     ).apply { gradientType = GradientDrawable.LINEAR_GRADIENT }
+
+    /** v1.37: 카드 안의 알약 버튼 하나(주요=그라데이션, 보조=연한 테두리). */
+    private fun actionPill(label: String, primary: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = SettingsLayoutSpec.CARD_BODY_SP
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            if (primary) {
+                setTextColor(0xFFFFFFFF.toInt())
+                background = gradientRippleBackground(
+                    FloatingUiSpec.COL_INDIGO_DEEP, FloatingUiSpec.COL_BLUE_DEEP,
+                    dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f), 0x40FFFFFF
+                )
+                elevation = dp(SettingsLayoutSpec.BUTTON_ELEVATION_DP)
+            } else {
+                setTextColor(SettingsLayoutSpec.ACCENT)
+                background = rippleBackground(
+                    SettingsLayoutSpec.FIELD_BG,
+                    dp(SettingsLayoutSpec.BUTTON_HEIGHT_DP / 2f),
+                    0x332E6BE6,
+                    0xFFCBD9F7.toInt(),
+                    dp(1f)
+                )
+            }
+            isClickable = true
+            contentDescription = label
+            setOnClickListener { onClick() }
+        }
+
+    /** v1.37: 용어집 목록의 작은 글자 버튼(수정·삭제). */
+    private fun smallActionLabel(label: String, color: Int, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = SettingsLayoutSpec.CAPTION_SP
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(color)
+            setPadding(dpInt(10f), dpInt(8f), dpInt(4f), dpInt(8f))
+            isClickable = true
+            contentDescription = label
+            setOnClickListener { onClick() }
+        }
 
     /** 카드 안의 두 버튼 한 줄(왼쪽=주요, 오른쪽=보조). */
     private fun actionRow(

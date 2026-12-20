@@ -63,10 +63,48 @@ object TranslationClient {
         val source = LanguageCatalog.resolveSource(config.sourceLang, trimmed)
         if (source == config.targetLang) return trimmed
         cached(trimmed, config)?.let { return it }
-        val translated = request(trimmed, config, source)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        // v1.37: URL·이메일·날짜·금액·소수·버전 번호와 용어집 용어를 플레이스홀더로 보호해 번역합니다.
+        val prepared = prepareForTranslation(trimmed)
+        val translated = if (!TextProtectionPolicy.hasTranslatableContent(prepared)) {
+            // 전부 보호 토큰뿐이면 번역 요청 없이 바로 원복합니다(용어집은 적용됨).
+            restoreForTranslation(prepared.masked, prepared).trim().takeIf { it.isNotEmpty() }
+        } else {
+            val raw = request(prepared.masked, config, source) ?: return null
+            restoreForTranslation(raw, prepared).trim().takeIf { it.isNotEmpty() }
+        } ?: return null
         cache.put(key(trimmed, config, source), translated)
         return translated
     }
+
+    /**
+     * v1.37: [Translator.translateText] 처럼 이미 [TextProtectionPolicy] 로 마스킹된 조각을
+     * 추가 마스킹·원복 없이 그대로 번역합니다(원복은 호출 쪽이 전체 토큰 표로 한 번에 합니다).
+     * 캐시는 마스킹 문자열 기준이라 서로 다른 원문의 같은 마스킹 조각이 요청을 공유할 수 있고,
+     * 플레이스홀더가 남아 있으므로 원문별 원복은 호출 쪽에서 정확히 이루어집니다.
+     */
+    fun requestMasked(masked: String, config: TranslationConfig, source: String): String? {
+        val trimmed = masked.trim()
+        if (trimmed.isEmpty()) return null
+        if (source == config.targetLang) return trimmed
+        val maskedKey = config.cacheKey() + "\u0000" + source + "\u0000" +
+            GlossaryHolder.signature() + "\u0000m\u0000" + trimmed
+        cache.get(maskedKey)?.let { return it }
+        val raw = request(trimmed, config, source)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        cache.put(maskedKey, raw)
+        return raw
+    }
+
+    /** v1.37: 원문을 용어집·보호 정책으로 마스킹합니다. */
+    private fun prepareForTranslation(text: String): TextProtectionPolicy.Prepared {
+        val glossary = if (GlossaryHolder.enabled) GlossaryHolder.glossary else null
+        return TextProtectionPolicy.prepare(text, glossary)
+    }
+
+    /** v1.37: 번역 결과의 플레이스홀더를 원래 값(또는 고정 용어집 번역어)으로 되돌립니다. */
+    private fun restoreForTranslation(
+        translated: String,
+        prepared: TextProtectionPolicy.Prepared
+    ): String = TextProtectionPolicy.restore(translated, prepared).text
 
     /**
      * 여러 문자열을 번역합니다. 콜백의 인덱스는 [texts]의 위치이고,
@@ -130,10 +168,21 @@ object TranslationClient {
 
     // ------------------------------------------------------------ 배치 번역
 
+    /** v1.37: 마스킹된 요청 하나와 그 원문 정보. */
+    private data class PendingOriginal(
+        val original: String,
+        val prepared: TextProtectionPolicy.Prepared,
+        val source: String
+    )
+
     /**
      * 블록 여러 개를 한 요청으로 묶어 번역합니다.
      * 캐시 → (자동일 때) 로컬 → 온라인 사슬(Edge 배치 → MyMemory 개별) 순서로
      * 결과가 생기는 대로 콜백합니다.
+     *
+     * v1.37: 각 원문은 번역 전에 [TextProtectionPolicy] 로 URL·숫자·날짜·용어집을
+     * 플레이스홀더로 마스킹합니다. 마스킹 결과가 같은 원문들은 요청 한 번을 공유하고,
+     * 원복과 캐시 저장은 원문별로 따로 합니다.
      */
     private fun dispatchBatched(
         groups: Map<String, List<Int>>,
@@ -155,41 +204,82 @@ object TranslationClient {
             }
             if (pending.isEmpty()) return@execute
 
-            var remaining: List<String> = pending
+            val byMasked = LinkedHashMap<String, MutableList<PendingOriginal>>()
+            val sourceByMasked = HashMap<String, String>()
+            for (text in pending) {
+                val prepared = prepareForTranslation(text)
+                val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+                if (!TextProtectionPolicy.hasTranslatableContent(prepared)) {
+                    // 보호 토큰뿐이면 번역 요청 없이 바로 원복합니다(용어집은 적용됨).
+                    val final = restoreForTranslation(prepared.masked, prepared)
+                        .trim().takeIf { it.isNotEmpty() }
+                    if (final != null) cache.put(key(text, config, source), final)
+                    deliver(text, final)
+                    continue
+                }
+                val maskedKey = prepared.masked.trim()
+                if (maskedKey.isEmpty()) {
+                    deliver(text, null)
+                    continue
+                }
+                byMasked.getOrPut(maskedKey) { ArrayList() }
+                    .add(PendingOriginal(text, prepared, source))
+                sourceByMasked.putIfAbsent(maskedKey, source)
+            }
+            if (byMasked.isEmpty()) return@execute
+
+            val maskedDeliver: (String, String?) -> Unit = { masked, raw ->
+                val list = byMasked[masked]
+                if (list != null) {
+                    for (item in list) {
+                        val final = if (raw == null) null
+                        else restoreForTranslation(raw, item.prepared)
+                            .trim().takeIf { it.isNotEmpty() }
+                        if (final != null) cache.put(key(item.original, config, item.source), final)
+                        deliver(item.original, final)
+                    }
+                }
+            }
+            val sourceResolver: (String) -> String = { masked ->
+                sourceByMasked[masked] ?: LanguageCatalog.resolveSource(config.sourceLang, masked)
+            }
+            var remaining: List<String> = byMasked.keys.toList()
             if (TranslationEngines.usesLocalFirst(config.engine)) {
-                remaining = localBatch(remaining, config, deliver)
+                remaining = localBatch(remaining, config, maskedDeliver, sourceResolver)
             }
             for (engine in TranslationEngines.onlineChain(config.engine)) {
                 if (remaining.isEmpty()) break
                 remaining = when (engine) {
-                    TranslationEngines.EDGE -> edgeBatch(remaining, config, deliver)
-                    TranslationEngines.AI -> perTextBatch(remaining, config, deliver) { text, source ->
+                    TranslationEngines.EDGE ->
+                        edgeBatch(remaining, config, maskedDeliver, sourceResolver)
+
+                    TranslationEngines.AI -> perTextBatch(remaining, config, maskedDeliver, sourceResolver) { text, source ->
                         AiTranslator.translate(text, source, config.targetLang, config)
                     }
 
-                    TranslationEngines.MYMEMORY -> perTextBatch(remaining, config, deliver) { text, source ->
+                    TranslationEngines.MYMEMORY -> perTextBatch(remaining, config, maskedDeliver, sourceResolver) { text, source ->
                         httpRequest(text, config, source, config.endpoint.trim())
                     }
 
-                    TranslationEngines.GOOGLE -> perTextBatch(remaining, config, deliver) { text, source ->
+                    TranslationEngines.GOOGLE -> perTextBatch(remaining, config, maskedDeliver, sourceResolver) { text, source ->
                         googleRequest(text, source, config.targetLang)
                     }
 
-                    TranslationEngines.BAIDU -> perTextBatch(remaining, config, deliver) { text, source ->
+                    TranslationEngines.BAIDU -> perTextBatch(remaining, config, maskedDeliver, sourceResolver) { text, source ->
                         baiduRequest(
                             text, source, config.targetLang,
                             config.baiduAppId.trim(), config.baiduKey.trim()
                         )
                     }
 
-                    TranslationEngines.CUSTOM -> perTextBatch(remaining, config, deliver) { text, source ->
+                    TranslationEngines.CUSTOM -> perTextBatch(remaining, config, maskedDeliver, sourceResolver) { text, source ->
                         httpRequest(text, config, source, config.endpoint.trim())
                     }
 
                     else -> remaining
                 }
             }
-            for (text in remaining) deliver(text, null)
+            for (masked in remaining) maskedDeliver(masked, null)
         }
     }
 
@@ -197,10 +287,11 @@ object TranslationClient {
     private fun localBatch(
         texts: List<String>,
         config: TranslationConfig,
-        deliver: (String, String?) -> Unit
+        deliver: (String, String?) -> Unit,
+        resolveSource: (String) -> String
     ): List<String> {
         val translations = poolMap(texts) { text ->
-            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            val source = resolveSource(text)
             MlKitLocalTranslator.translate(
                 text, source, config.targetLang, allowDownload = false
             )
@@ -211,14 +302,13 @@ object TranslationClient {
             if (translated == null) {
                 leftovers.add(text)
             } else {
-                cache.put(key(text, config, LanguageCatalog.resolveSource(config.sourceLang, text)), translated)
                 deliver(text, translated)
             }
         }
         if (leftovers.isNotEmpty()) {
             val sample = leftovers.first()
             MlKitLocalTranslator.requestBackgroundDownload(
-                LanguageCatalog.resolveSource(config.sourceLang, sample),
+                resolveSource(sample),
                 config.targetLang
             )
         }
@@ -229,14 +319,14 @@ object TranslationClient {
     private fun edgeBatch(
         texts: List<String>,
         config: TranslationConfig,
-        deliver: (String, String?) -> Unit
+        deliver: (String, String?) -> Unit,
+        resolveSource: (String) -> String
     ): List<String> {
         val bySource = LinkedHashMap<String, MutableList<String>>()
         val leftovers = ArrayList<String>()
         for (text in texts) {
-            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            val source = resolveSource(text)
             if (source == config.targetLang) {
-                cache.put(key(text, config, source), text)
                 deliver(text, text)
             } else {
                 bySource.getOrPut(source) { ArrayList() }.add(text)
@@ -249,7 +339,6 @@ object TranslationClient {
                 if (translated == null) {
                     leftovers.add(text)
                 } else {
-                    cache.put(key(text, config, source), translated)
                     deliver(text, translated)
                 }
             }
@@ -262,12 +351,13 @@ object TranslationClient {
         texts: List<String>,
         config: TranslationConfig,
         deliver: (String, String?) -> Unit,
+        resolveSource: (String) -> String,
         fetcher: (String, String) -> String?
     ): List<String> {
         val jobs = ArrayList<Pair<String, String>>()
         val leftovers = ArrayList<String>()
         for (text in texts) {
-            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            val source = resolveSource(text)
             if (source == config.targetLang) {
                 deliver(text, text)
             } else {
@@ -282,7 +372,6 @@ object TranslationClient {
             if (translated == null) {
                 leftovers.add(job.first)
             } else {
-                cache.put(key(job.first, config, job.second), translated)
                 deliver(job.first, translated)
             }
         }
@@ -296,7 +385,7 @@ object TranslationClient {
     }
 
     private fun key(text: String, config: TranslationConfig, source: String): String =
-        config.cacheKey() + "\u0000" + source + "\u0000" + text.trim()
+        config.cacheKey() + "\u0000" + source + "\u0000" + GlossaryHolder.signature() + "\u0000" + text.trim()
 
     // ------------------------------------------------------------ 단건 번역
 
