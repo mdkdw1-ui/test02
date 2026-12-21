@@ -214,10 +214,16 @@ object Translator {
         }
     }
 
-    /** 인식기 종류가 붙은 후보들을 [AutoOcrPolicy.selectDetailed]로 고릅니다. */
+    /**
+     * 인식기 종류가 붙은 후보들을 [AutoOcrPolicy.selectDetailed]로 고릅니다.
+     * v1.39: 동영상 자막 모드에서는 OCR 입력 크기([frameWidth]×[frameHeight])를 넘겨
+     * 화면 모서리의 작은 워터마크(`Jable.tv`, `IPPA 010054` 등)를 후보에서 뺍니다.
+     */
     private fun selectKindLines(
         kindLines: List<KindLine>,
-        targetLang: String
+        targetLang: String,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0
     ): Pair<List<KindLine>, AutoOcrPolicy.Selection> {
         val candidates = kindLines.mapIndexed { index, kl ->
             AutoOcrPolicy.Candidate(
@@ -230,7 +236,7 @@ object Translator {
                 kind = kl.kind
             )
         }
-        val selection = AutoOcrPolicy.selectDetailed(candidates, targetLang)
+        val selection = AutoOcrPolicy.selectDetailed(candidates, targetLang, frameWidth, frameHeight)
         val picked = selection.lines.mapNotNull { kindLines.getOrNull(it.id) }
         return picked to selection
     }
@@ -285,7 +291,7 @@ object Translator {
         }
         fun probeAll() {
             recognizeKinds(sticky.kinds, image) { flat ->
-                val (picked, selection) = selectKindLines(flat, targetLang)
+                val (picked, selection) = selectKindLines(flat, targetLang, plan.width, plan.height)
                 sticky.onSelected(selection.winnerKind, selection.kindsPresent)
                 finish(picked)
             }
@@ -300,12 +306,14 @@ object Translator {
                     recognizeKinds(listOf(primary), image) { primaryFlat ->
                         val primaryTexts = primaryFlat.map { it.line.text }
                         if (sticky.acceptsPrimary(primary, primaryTexts)) {
-                            val (primaryPicked, _) = selectKindLines(primaryFlat, targetLang)
+                            val (primaryPicked, _) = selectKindLines(primaryFlat, targetLang, plan.width, plan.height)
                             sticky.onStickyAccepted(primary)
                             finish(primaryPicked)
                         } else {
                             recognizeKinds(sticky.fallbackKinds(), image) { otherFlat ->
-                                val (picked, selection) = selectKindLines(primaryFlat + otherFlat, targetLang)
+                                val (picked, selection) = selectKindLines(
+                                    primaryFlat + otherFlat, targetLang, plan.width, plan.height
+                                )
                                 sticky.onSelected(selection.winnerKind, selection.kindsPresent)
                                 finish(picked)
                             }
@@ -498,6 +506,7 @@ object Translator {
                 if (body.isEmpty()) continue
                 if (box.width() < 6 || box.height() < 6) continue
                 // v1.38: 문단으로 합치기 전에 라틴 OCR 깨짐 노이즈 줄(예: `TIN2-OE-OE5`, `o EM|CH,`)을 먼저 버립니다.
+                // v1.39: CJK 배경 오인식(`128 … 0}`)·기형 기호 줄도 여기서 먼저 버립니다.
                 // 그래야 노이즈가 옆의 정상 자막과 한 문단으로 묶여 살아남지 않습니다.
                 if (AutoOcrPolicy.isLikelyOcrNoise(body)) continue
                 input.add(

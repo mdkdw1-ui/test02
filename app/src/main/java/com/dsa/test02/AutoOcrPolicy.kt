@@ -30,7 +30,17 @@ import kotlin.math.min
  * - [selectDetailed]: CJK 인식기가 유효한 자막을 잡았고 LATIN 인식기가 그 옆/위에 1~2토큰 파편을
  *   뱉으면(Latin fragment) 그 파편을 우선 배제합니다.
  *
- * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest], [V138LogicTest])로 검증합니다.
+ * ### v1.39 CJK 배경 오인식·워터마크 필터
+ * 중국어/일본어 인식기가 자막 없는 야외 배경(담장·아스팔트·나뭇잎)을
+ * `128 初期の場合。小西ペアタイプ 0}` 처럼 기형 기호와 숫자가 섞인 한자·가나 줄로 오인식해
+ * 번역 상자(`128 초창기의 경우. 샤오 시 페어 타입 0}`)가 뜨던 문제를 막습니다.
+ * - [isLikelyCjkNoise]: CJK/한글 줄의 기형 코드 기호(`{`, `}`, `|`, `\`, `^`), 짝 안 맞는
+ *   ASCII 괄호(`()[]`), 숫자·라틴과 섞인 짝 안 맞는 CJK 괄호/따옴표, 숫자+고립 CJK 파편([isIsolatedCjkFragment])
+ * - [isVideoWatermark]: 동영상 모드에서 화면 모서리의 아주 작은 글자(예: `Jable.tv`, `IPPA 010054`)를
+ *   후보에서 제외합니다. `selectDetailed(..., frameWidth, frameHeight)` 로 프레임 크기를 넘길 때만 적용합니다.
+ * - 정상 일본어·중국어·한국어 자막(1~2줄, 이중 자막, 숫자가 든 날짜·단위·따옴표 포함)은 그대로 통과합니다.
+ *
+ * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest], [V138LogicTest], [V139LogicTest])로 검증합니다.
  */
 object AutoOcrPolicy {
     /** 번역에 넣을 최소 글자 수(자모·한자·가나·라틴). 아이콘 하나(文 등)는 버립니다. */
@@ -325,7 +335,8 @@ object AutoOcrPolicy {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         val c = count(trimmed)
-        if (c.kana > 0 || c.han > 0 || c.hangul > 0) return false
+        // v1.39: CJK·한글 줄도 기형 기호·짝 안 맞는 괄호·숫자+고립 CJK 파편이면 노이즈로 봅니다.
+        if (c.kana > 0 || c.han > 0 || c.hangul > 0) return isLikelyCjkNoise(trimmed)
         if (hasNonLatinLetters(trimmed)) return false
         // 숫자·기호만 있는 줄은 글자 수 검사(isMeaningful)가 따로 걸러 냅니다.
         if (c.latin == 0) return false
@@ -347,6 +358,157 @@ object AutoOcrPolicy {
             tokens.none { isModelCodeToken(it) || isInlineDigitCodeToken(it) }
         ) return true
         return false
+    }
+
+    // ---------------------------------------------------- v1.39 CJK 배경 오인식·워터마크 필터
+
+    /** v1.39: CJK/한글 자막에 섞이면 기형인 코드성 기호(중괄호·파이프·역슬래시·캐럿). */
+    private const val BROKEN_CJK_SYMBOLS = "{}|\\^"
+
+    /** v1.39: 숫자+고립 CJK 파편 줄로 볼 최대 CJK 글자 수. */
+    const val ISOLATED_CJK_MAX_LETTERS = 3
+
+    /** v1.39: 고립 CJK 파편 줄로 볼 최소 숫자 토큰 수(예: `128 初期 0`). */
+    const val ISOLATED_CJK_MIN_DIGIT_TOKENS = 2
+
+    /** 날짜·개수 단위로 쓰여 고립 파편으로 오인하면 안 되는 한자·가나. */
+    private const val DATE_COUNTER_CHARS = "年月日時分秒号號回番第話话個个枚人本円元点階歳才週間"
+
+    /** ASCII 괄호 짝. 짝이 안 맞으면 CJK 줄에서도 기형으로 봅니다. */
+    private val ASCII_BRACKET_PAIRS: List<Pair<Char, Char>> = listOf(
+        '(' to ')', '[' to ']', '{' to '}'
+    )
+
+    /**
+     * v1.39: 전각 괄호·따옴표 짝. 일본어 자막은 두 줄에 걸쳐 `「` … `」` 를 나눠 쓰기도 하므로
+     * 짝이 안 맞아도 숫자·라틴이 섞였을 때만 노이즈로 봅니다.
+     */
+    private val CJK_BRACKET_PAIRS: List<Pair<Char, Char>> = listOf(
+        '（' to '）', '［' to '］', '｛' to '｝',
+        '「' to '」', '『' to '』', '【' to '】', '《' to '》', '〈' to '〉', '〔' to '〕'
+    )
+
+    /** v1.39: 동영상 화면 모서리 워터마크로 볼 최대 줄 높이 비율(프레임 높이 대비). */
+    const val WATERMARK_MAX_HEIGHT_RATIO = 0.06f
+
+    /** v1.39: 워터마크 가장자리 가로 구역 비율(왼쪽·오른쪽 각각). */
+    const val WATERMARK_EDGE_X_RATIO = 0.22f
+
+    /** v1.39: 워터마크 가장자리 세로 구역 비율(위쪽·아래쪽 각각). */
+    const val WATERMARK_EDGE_Y_RATIO = 0.15f
+
+    /** v1.39: 워터마크 후보의 최대 가로 폭 비율(좌우 워터마크가 합쳐진 큰 상자 방지). */
+    const val WATERMARK_MAX_WIDTH_RATIO = 0.35f
+
+    private fun isCjkWordChar(ch: Char): Boolean =
+        ch in '\uAC00'..'\uD7AF' || ch in '\u1100'..'\u11FF' || ch in '\u3130'..'\u318F' ||
+            ch in '\u3040'..'\u30FF' || ch in '\u31F0'..'\u31FF' || ch in '\uFF65'..'\uFF9F' ||
+            ch in '\u3400'..'\u4DBF' || ch in '\u4E00'..'\u9FFF' || ch in '\uF900'..'\uFAFF'
+
+    private fun isDigitChar(ch: Char): Boolean =
+        ch in '0'..'9' || ch in '\uFF10'..'\uFF19'
+
+    private fun bracketsMatched(text: String, pairs: List<Pair<Char, Char>>): Boolean {
+        if (pairs.isEmpty()) return true
+        val openToClose = HashMap<Char, Char>(pairs.size)
+        val closeToOpen = HashMap<Char, Char>(pairs.size)
+        for ((open, close) in pairs) {
+            openToClose[open] = close
+            closeToOpen[close] = open
+        }
+        val expected = ArrayList<Char>()
+        for (ch in text) {
+            val close = openToClose[ch]
+            if (close != null) {
+                expected.add(close)
+                continue
+            }
+            if (ch in closeToOpen) {
+                if (expected.isEmpty()) return false
+                if (expected.removeAt(expected.size - 1) != ch) return false
+            }
+        }
+        return expected.isEmpty()
+    }
+
+    /** v1.39: ASCII 괄호 `()[]{}` 짝이 안 맞는지. */
+    fun hasUnbalancedAsciiBrackets(text: String): Boolean = !bracketsMatched(text, ASCII_BRACKET_PAIRS)
+
+    /** v1.39: 전각 괄호·일본어 따옴표 짝이 안 맞는지. */
+    fun hasUnbalancedCjkBrackets(text: String): Boolean = !bracketsMatched(text, CJK_BRACKET_PAIRS)
+
+    /** v1.39: 숫자와 고립된 짧은 CJK 조각이 섞인 배경 오인식인지(예: `128 初期 0`, `12 ああ 34`, `128初期0`). */
+    fun isIsolatedCjkFragment(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val c = count(trimmed)
+        val cjk = c.han + c.kana
+        if (cjk !in 1..ISOLATED_CJK_MAX_LETTERS) return false
+        if (c.digits == 0) return false
+        val cjkChars = trimmed.filter { isCjkWordChar(it) }
+        // 날짜·개수 단위(12月20日, 第12話, 2026年 …)는 자연스러운 짧은 줄이므로 건드리지 않습니다.
+        if (cjkChars.isNotEmpty() && cjkChars.all { it in DATE_COUNTER_CHARS }) return false
+        val tokens = trimmed.split(WHITESPACE).filter { it.isNotEmpty() }
+        val digitTokens = tokens.count { token ->
+            token.any { isDigitChar(it) } && token.none { it.isLetter() }
+        }
+        if (digitTokens >= ISOLATED_CJK_MIN_DIGIT_TOKENS) return true
+        // 공백 없이 숫자-한자/가나-숫자가 한 덩어리로 붙은 경우(예: 128初期0)
+        val start = trimmed.indexOfFirst { !isDigitChar(it) && !it.isWhitespace() }
+        if (start > 0) {
+            val end = trimmed.indexOfLast { !isDigitChar(it) && !it.isWhitespace() }
+            if (end >= start && end < trimmed.length - 1) {
+                val hasPrefixDigits = trimmed.substring(0, start).any { isDigitChar(it) }
+                val hasSuffixDigits = trimmed.substring(end + 1).any { isDigitChar(it) }
+                if (hasPrefixDigits && hasSuffixDigits) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * v1.39: CJK(한자·가나)·한글 줄이 배경/워터마크 오인식인지.
+     *
+     * - `{`, `}`, `|`, `\`, `^` 같은 코드성 기호가 섞이면 노이즈(예: `128 … 0}`).
+     * - ASCII 괄호 `()[]{}` 짝이 안 맞으면 노이즈.
+     * - 전각 괄호·따옴표 짝이 안 맞더라도 숫자·라틴이 섞였을 때만 노이즈(두 줄로 나뉜 `「` … `」` 보호).
+     * - 숫자 토큰·숫자 테두리 사이에 낀 1~3글자 CJK 조각은 노이즈([isIsolatedCjkFragment]).
+     * - 자연스러운 일본어·중국어·한국어 문장과 숫자가 든 날짜·단위·% 표기는 그대로 둡니다.
+     */
+    fun isLikelyCjkNoise(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val c = count(trimmed)
+        if (c.han == 0 && c.kana == 0 && c.hangul == 0) return false
+        if (trimmed.any { it in BROKEN_CJK_SYMBOLS }) return true
+        if (hasUnbalancedAsciiBrackets(trimmed)) return true
+        // 한글 줄은 기형 기호·ASCII 괄호 검사까지만 합니다(자연스러운 한글 문장 보호).
+        if (c.han == 0 && c.kana == 0) return false
+        if (hasUnbalancedCjkBrackets(trimmed) && (c.digits > 0 || c.latin > 0)) return true
+        if (isIsolatedCjkFragment(trimmed)) return true
+        return false
+    }
+
+    /**
+     * v1.39: 동영상 모드에서 화면 모서리의 아주 작은 글자(워터마크)인지.
+     *
+     * 줄 높이가 프레임 높이의 [WATERMARK_MAX_HEIGHT_RATIO](6%) 이하이고, 가로 폭이
+     * [WATERMARK_MAX_WIDTH_RATIO](35%) 이하이며, 상자의 중심이 좌우 끝 [WATERMARK_EDGE_X_RATIO](22%)·
+     * 상하 끝 [WATERMARK_EDGE_Y_RATIO](15%) 구역 안(모서리)일 때만 워터마크로 봅니다.
+     * 화면 가운데의 자막(작은 글씨 포함)과 큰 로고는 걸리지 않습니다.
+     */
+    fun isVideoWatermark(candidate: Candidate, frameWidth: Int, frameHeight: Int): Boolean {
+        if (frameWidth <= 0 || frameHeight <= 0) return false
+        if (candidate.width <= 0 || candidate.height <= 0) return false
+        if (candidate.height > frameHeight * WATERMARK_MAX_HEIGHT_RATIO) return false
+        if (candidate.width > frameWidth * WATERMARK_MAX_WIDTH_RATIO) return false
+        val cx = (candidate.left + candidate.right) / 2f
+        val cy = (candidate.top + candidate.bottom) / 2f
+        val edgeX = cx < frameWidth * WATERMARK_EDGE_X_RATIO ||
+            cx > frameWidth * (1f - WATERMARK_EDGE_X_RATIO)
+        val edgeY = cy < frameHeight * WATERMARK_EDGE_Y_RATIO ||
+            cy > frameHeight * (1f - WATERMARK_EDGE_Y_RATIO)
+        return edgeX && edgeY
     }
 
     /** v1.38: 정상 영어 문장이 아닌 1~2토큰 파편인지(단어다운 토큰이 하나도 없음). */
@@ -410,22 +572,31 @@ object AutoOcrPolicy {
      */
     fun select(
         candidates: List<Candidate>,
-        targetLang: String = LanguageCatalog.KO
-    ): List<Candidate> = selectDetailed(candidates, targetLang).lines
+        targetLang: String = LanguageCatalog.KO,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0
+    ): List<Candidate> = selectDetailed(candidates, targetLang, frameWidth, frameHeight).lines
 
     fun selectDetailed(
         candidates: List<Candidate>,
-        targetLang: String = LanguageCatalog.KO
+        targetLang: String = LanguageCatalog.KO,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0
     ): Selection {
         val target = LanguageCatalog.normalizeTarget(targetLang)
+        // v1.39: 동영상 모드에서 프레임 크기를 넘기면 모서리의 작은 워터마크 후보를 먼저 배제합니다.
+        val videoFrame = frameWidth > 0 && frameHeight > 0
+        fun isWatermark(c: Candidate): Boolean =
+            videoFrame && isVideoWatermark(c, frameWidth, frameHeight)
         // v1.38: 중국어·일본어 인식기가 잡은 유효한 자막 줄(이중 자막에서 라틴 파편을 배제하는 기준).
         val validCjk = candidates.filter { c ->
-            c.width > 0 && c.height > 0 && isCjkKind(c.kind) &&
+            c.width > 0 && c.height > 0 && isCjkKind(c.kind) && !isWatermark(c) &&
                 isMeaningful(c.text) && score(c.text, c.kind) > 0.0
         }
         val scored = ArrayList<Pair<Candidate, Double>>()
         for (c in candidates) {
             if (c.width <= 0 || c.height <= 0) continue
+            if (isWatermark(c)) continue
             if (!isMeaningful(c.text)) continue
             val s = score(c.text, c.kind)
             if (s <= 0.0) continue

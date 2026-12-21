@@ -840,8 +840,12 @@ class CaptureService : Service() {
                 }
                 VideoSubtitleTracker.Decision.IGNORE_EMPTY -> {
                     // 자막이 사라진 것을 확인하려면 빈 OCR이 두 번 이어져야 합니다(EMPTY_CLEAR_FRAMES).
-                    // 변화 감지가 같은 빈 화면을 건너뛰지 않도록 다음 회차 OCR을 강제합니다.
-                    if (videoTracker.lastSignature.isNotEmpty()) videoDelta.forceNextOcr()
+                    // v1.39: 노이즈 필터로 빈 결과가 나온 뒤 다음 회차가 3×6 모션 게이트·셀 변화 감지에서
+                    // 건너뛰어지지 않도록 두 게이트 모두 강제로 통과시켜 상자를 빠르게 지웁니다.
+                    if (videoTracker.lastSignature.isNotEmpty()) {
+                        videoDelta.forceNextOcr()
+                        videoFrameMotion.forceNextOcr()
+                    }
                 }
                 VideoSubtitleTracker.Decision.UNCHANGED -> {}
             }

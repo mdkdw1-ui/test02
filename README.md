@@ -1,4 +1,4 @@
-# My 화면번역 — 화면 글자 인식 + 자동 번역 (v1.38)
+# My 화면번역 — 화면 글자 인식 + 자동 번역 (v1.39)
 
 화면을 캡처해 OCR(ML Kit, 기기 안 처리)로 글자를 읽고, 선택한 언어로 번역해 플로팅 창에 보여 줍니다.
 
@@ -24,6 +24,49 @@
 - `from`을 생략하면 자동 감지(`from=auto`는 400). 브라우저 User-Agent가 없으면 400.
 - 한 요청이 너무 크면 서버가 500을 돌려주므로 30블록·2,000자로 나누고, 한 묶음이 통째로
   실패하면 반으로 쪼개 다시 보냅니다.
+
+## v1.39 변경 — 동영상 유령 자막(CJK 배경 오인식)·기형 기호·워터마크 차단
+
+요청: 원문 자막이 전혀 없는 야외 길거리 영상에서 하단에 `128 초창기의 경우. 샤오 시 페어 타입 0}`
+같은 엉뚱한 번역 상자가 떠 있음(2026-12-21 스크린샷, 상단에는 작은 `Jable.tv`·`IPPA 010054` 워터마크만 있음).
+
+- 원인: v1.38 라틴 노이즈 필터는 `LATIN` 인식기 결과만 걸렀고, `isLikelyOcrNoise` 는 한자·가나·한글이
+  하나라도 있으면 곧바로 `false` 를 돌려줬습니다. 그래서 중국어/일본어 인식기가 자막 없는 배경(담장·아스팔트·나뭇잎)을
+  `128 初期の場合。小西ペアタイプ 0}` 처럼 숫자·기형 중괄호가 섞인 CJK 줄로 오인식해도 `isMeaningful` 을 통과해
+  번역기로 가고, 빈 프레임이 아니라 노이즈 프레임이 계속 들어와 오버레이가 지워지지 않았습니다.
+
+### 1) CJK 배경 오인식 필터 (`AutoOcrPolicy`)
+
+- **기형 코드 기호** (`BROKEN_CJK_SYMBOLS`): CJK/한글 줄에 `{`, `}`, `|`, `\`, `^` 가 있으면 노이즈(예: `128 … 0}`).
+- **짝 안 맞는 괄호**: ASCII `()[]{}` 는 짝이 안 맞으면 노이즈(`hasUnbalancedAsciiBrackets`).
+  전각 괄호·일본어 따옴표는 두 줄에 걸쳐 `「` … `」` 를 나눠 쓰는 정상 자막을 살리기 위해
+  짝이 안 맞더라도 숫자·라틴이 섞였을 때만 노이즈로 봅니다(`hasUnbalancedCjkBrackets`).
+- **숫자 + 고립 CJK 파편** (`isIsolatedCjkFragment`): CJK 글자가 1~3자뿐이고 숫자 토큰이 둘 이상 떨어져 있거나
+  (`128 初期 0`, `12 ああ 34`), 공백 없이 숫자-한자/가나-숫자가 붙은 경우(`128初期0`) 노이즈.
+  `2026年12月21日`, `1月2日`, `第12話`, `12月20日 12:00`, `50%オフ`, `128秒経過`, `3年前に戻りたい`, `100 均一` 등
+  날짜·단위·비율이 든 정상 표기는 통과합니다.
+- `isMeaningful` → `isLikelyOcrNoise` → `isLikelyCjkNoise` 경로로 `StickyOcrPolicy.acceptsPrimary`,
+  `Translator.toLines` 사전 필터, `CaptureService.planBlockItems` 에서 모두 걸러집니다.
+- CJK 오인식만 남은 프레임은 빈 지문이 되어 `VideoSubtitleTracker` 가 빈 프레임 2회 후 상자를 지웁니다.
+  v1.39: `IGNORE_EMPTY` 다음 회차에 `videoDelta.forceNextOcr()` 와 함께 `videoFrameMotion.forceNextOcr()` 도 걸어
+  3×6 모션 게이트가 빈 프레임 확인을 건너뛰지 않게 했습니다.
+
+### 2) 화면 모서리 워터마크 제외 (`isVideoWatermark`)
+
+- `Translator.recognizeVideoLines` → `selectKindLines(..., plan.width, plan.height)` →
+  `AutoOcrPolicy.selectDetailed(candidates, targetLang, frameWidth, frameHeight)` 로 OCR 입력 크기를 넘겨,
+  줄 높이가 프레임 높이의 6% 이하·폭이 35% 이하이면서 중심이 좌우 끝 22%·상하 끝 15% 구역(모서리) 안인 작은 글자를
+  워터마크로 보고 후보에서 뺍니다(예: `Jable.tv`, `IPPA 010054`). 화면 가운데 자막·작은 자막·큰 로고는 걸리지 않습니다.
+- 수동 전체 화면 번역(프레임 크기 없이 호출)에는 적용하지 않습니다.
+- 자기 오버레이 방어는 기존대로 캡처 직전 `hideOverlaysForVideoFrame()` 이 블록 창·접근성 창·버튼을 INVISIBLE 로 가리고,
+  `FrameCapturePolicy.isStaleFrame` 이 숨기기 전 타임스탬프 프레임을 버리며, 타겟 언어(한국어) 줄은 선택에서 빠집니다.
+
+### 3) 단위 테스트
+
+- `V139LogicTest` 추가: 스크린샷 유령 자막(`128 … 0}`, `128 초창기의 경우 … 0}`) 필터, 기형 기호·짝 안 맞는 괄호,
+  숫자+고립 CJK 파편, 정상 날짜·단위·따옴표·1~2줄 이중 자막 보존, Sticky 폴백, 빈 프레임 오버레이 제거,
+  모서리 워터마크 검출/가운데 자막·큰 로고 보존, Translator·CaptureService 배선 소스 검사, 버전 139 일치.
+- V138 버전 검사는 이전 버전들과 같은 방식으로 "138 이상 + build.gradle 일치"로 완화했습니다.
 
 ## v1.38 변경 — 동영상 자막 OCR 라틴 노이즈 필터 (`o EM|CH,`, `TIN2-OE-OE5`)
 
