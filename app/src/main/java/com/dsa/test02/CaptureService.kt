@@ -235,11 +235,22 @@ class CaptureService : Service() {
     @Volatile
     private var lastVideoBlocks: List<TranslatedBlock> = emptyList()
 
+    /** 빈 OCR 직후에는 빠르게 다시 확인해 사라진 자막을 즉시 지웁니다. */
+    @Volatile
+    private var videoPendingEmptyCheck = false
+
     private val videoTickRunnable = object : Runnable {
         override fun run() {
             if (!videoAuto) return
             videoTick()
-            if (videoAuto) mainHandler.postDelayed(this, VideoAutoPolicy.INTERVAL_MS)
+            if (videoAuto) {
+                val delay = if (lastVideoBlocks.isNotEmpty() && !videoPendingEmptyCheck) {
+                    VideoAutoPolicy.SHOWN_INTERVAL_MS
+                } else {
+                    VideoAutoPolicy.INTERVAL_MS
+                }
+                mainHandler.postDelayed(this, delay)
+            }
         }
     }
 
@@ -584,38 +595,48 @@ class CaptureService : Service() {
             videoSticky.reset()
             videoFrameMotion.reset()
         }
-        mainHandler.post {
+        // 가리기 전에 큐의 옛 프레임을 먼저 비워, 숨김 대기(HIDE_SETTLE_MS) 중 도착한
+        // 깨끗한 프레임을 버리지 않고 바로 꺼내 깜빡임 시간을 대폭 줄입니다.
+        captureHandler.post {
             if (!videoAuto || exiting || session != videoSession) {
                 videoOcrBusy = false
                 return@post
             }
-            hideOverlaysForVideoFrame(videoArea)
-            val hiddenAtNanos = System.nanoTime()
-            mainHandler.postDelayed({
+            drainReader()
+            mainHandler.post {
                 if (!videoAuto || exiting || session != videoSession) {
                     videoOcrBusy = false
-                    restoreVideoOverlays()
-                    return@postDelayed
+                    return@post
                 }
-                val hadReader = imageReader != null
-                val reader = ensureDisplay()
-                if (reader == null) {
-                    videoOcrBusy = false
-                    restoreVideoOverlays()
-                    return@postDelayed
-                }
-                val waiter = FrameWaiter(
-                    reader,
-                    freshReader = !hadReader,
-                    hiddenAtNanos = hiddenAtNanos,
-                    policy = VideoAutoPolicy.framePolicy()
-                ) { image ->
-                    videoWaiter = null
-                    handleVideoFrame(image, session, videoArea)
-                }
-                videoWaiter = waiter
-                waiter.start()
-            }, VideoAutoPolicy.HIDE_SETTLE_MS)
+                hideOverlaysForVideoFrame(videoArea)
+                val hiddenAtNanos = System.nanoTime()
+                mainHandler.postDelayed({
+                    if (!videoAuto || exiting || session != videoSession) {
+                        videoOcrBusy = false
+                        restoreVideoOverlays()
+                        return@postDelayed
+                    }
+                    val hadReader = imageReader != null
+                    val reader = ensureDisplay()
+                    if (reader == null) {
+                        videoOcrBusy = false
+                        restoreVideoOverlays()
+                        return@postDelayed
+                    }
+                    val waiter = FrameWaiter(
+                        reader,
+                        freshReader = !hadReader,
+                        hiddenAtNanos = hiddenAtNanos,
+                        policy = VideoAutoPolicy.framePolicy(),
+                        drainBeforeWait = false
+                    ) { image ->
+                        videoWaiter = null
+                        handleVideoFrame(image, session, videoArea)
+                    }
+                    videoWaiter = waiter
+                    waiter.start()
+                }, VideoAutoPolicy.HIDE_SETTLE_MS)
+            }
         }
     }
 
@@ -847,6 +868,7 @@ class CaptureService : Service() {
             )
             when (videoTracker.onOcr(signature)) {
                 VideoSubtitleTracker.Decision.TRANSLATE -> {
+                    videoPendingEmptyCheck = false
                     val generation = videoGate.begin()
                     // 사용자가 지정한 원문 언어 설정을 그대로 유지합니다.
                     Translator.translateBlocks(
@@ -871,6 +893,7 @@ class CaptureService : Service() {
                     )
                 }
                 VideoSubtitleTracker.Decision.CLEAR -> {
+                    videoPendingEmptyCheck = false
                     videoGate.cancel()
                     lastVideoBlocks = emptyList()
                     mainHandler.post {
@@ -883,11 +906,14 @@ class CaptureService : Service() {
                     // v1.39: 노이즈 필터로 빈 결과가 나온 뒤 다음 회차가 3×6 모션 게이트·셀 변화 감지에서
                     // 건너뛰어지지 않도록 두 게이트 모두 강제로 통과시켜 상자를 빠르게 지웁니다.
                     if (videoTracker.lastSignature.isNotEmpty()) {
+                        videoPendingEmptyCheck = true
                         videoDelta.forceNextOcr()
                         videoFrameMotion.forceNextOcr()
                     }
                 }
-                VideoSubtitleTracker.Decision.UNCHANGED -> {}
+                VideoSubtitleTracker.Decision.UNCHANGED -> {
+                    videoPendingEmptyCheck = false
+                }
             }
             videoOcrBusy = false
         }
@@ -2164,6 +2190,7 @@ class CaptureService : Service() {
         private val freshReader: Boolean,
         private val hiddenAtNanos: Long,
         private val policy: FrameCapturePolicy = FrameCapturePolicy(),
+        private val drainBeforeWait: Boolean = true,
         private val onFrame: (Image?) -> Unit
     ) {
         private val finished = AtomicBoolean(false)
@@ -2210,7 +2237,7 @@ class CaptureService : Service() {
                 // 모두 버립니다. 그런 다음 강제 리프레시로 지금 화면의 새 프레임 한 장을 만듭니다.
                 // (v1.25의 "가린 뒤 큐를 비우면 정지 화면의 한 장을 잃는다" 문제는 바로 이어서
                 //  requestScreenRefresh 를 요청하므로 해결됩니다.)
-                drainReader()
+                if (drainBeforeWait) drainReader()
                 if (finished.get()) return@post
                 waitAgain(refresh = true)
             }
@@ -3171,7 +3198,7 @@ class CaptureService : Service() {
         // v1.36: 테마·불투명도·글자 크기·원문 함께 보기 설정을 바로 반영합니다.
         val appearanceNow = AppearanceStore.load(videoPrefs())
         appearance = appearanceNow
-        val items = planBlockItems(blocks, width, styleMode, appearanceNow)
+        val items = planBlockItems(blocks, width, screen.y, styleMode, appearanceNow)
         val signature = blockSignature(items, styleMode, appearanceNow.signature())
         // v1.30: 접근성 서비스 + 카드 복사 꺼짐 → 전체 화면 접근성 창(100% 불투명 + 스크롤 통과).
         // 그 밖의 경우는 v1.29 블록별 작은 창으로 자동 폴백합니다.
@@ -3924,10 +3951,12 @@ class CaptureService : Service() {
     private fun planBlockItems(
         blocks: List<TranslatedBlock>,
         screenWidth: Int,
+        screenHeight: Int = 0,
         styleMode: String,
         appearance: OverlayAppearance = OverlayAppearance()
     ): List<BlockItem> {
         val widthPx = if (screenWidth > 0) screenWidth else resources.displayMetrics.widthPixels
+        val heightPx = if (screenHeight > 0) screenHeight else resources.displayMetrics.heightPixels
         val adaptiveMode = OverlayStyleModes.isAdaptive(styleMode)
         val out = ArrayList<BlockItem>()
         for (block in blocks) {
@@ -3937,9 +3966,9 @@ class CaptureService : Service() {
             if (block.translated.isBlank()) continue
             if (AutoOcrPolicy.isLikelyOcrNoise(block.original)) continue
             val item = if (adaptiveMode) {
-                addAdaptiveItem(block, blocks, widthPx, appearance)
+                addAdaptiveItem(block, blocks, widthPx, heightPx, appearance)
             } else {
-                addCardItem(block, blocks, widthPx, appearance)
+                addCardItem(block, blocks, widthPx, heightPx, appearance)
             }
             if (item != null) out.add(item)
         }
@@ -3951,6 +3980,7 @@ class CaptureService : Service() {
         block: TranslatedBlock,
         blocks: List<TranslatedBlock>,
         widthPx: Int,
+        heightPx: Int,
         appearance: OverlayAppearance
     ): BlockItem? {
         val rect = block.rect
@@ -4027,9 +4057,18 @@ class CaptureService : Service() {
         val boxHeight = BlockTextLayout.boxHeightFor(
             contentHeight, padY, rect.height().toFloat()
         )
+        // 가로 전체 화면 하단 자막이 2줄 이상일 때 화면 아래로 잘리지 않게 위로 올립니다.
+        val topMarginPx = dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP) + blockShadowPadPx
+        val bottomMarginPx = max(dp(12f), dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP)) + blockShadowPadPx
+        var boxTop = rect.top.toFloat()
+        val maxBottom = if (heightPx > 0) heightPx - bottomMarginPx else Float.MAX_VALUE
+        if (boxTop + boxHeight > maxBottom) {
+            boxTop = max(topMarginPx, maxBottom - boxHeight)
+        }
+        val boxBottom = min(maxBottom, boxTop + boxHeight).coerceAtLeast(boxTop + 1f)
         val box = RectF(
-            rect.left.toFloat(), rect.top.toFloat(),
-            rect.left + boxWidth, rect.top + boxHeight
+            rect.left.toFloat(), boxTop,
+            rect.left + boxWidth, boxBottom
         )
         return makeBlockItem(
             block, box, layout, null, padX, padY,
@@ -4056,6 +4095,7 @@ class CaptureService : Service() {
         block: TranslatedBlock,
         blocks: List<TranslatedBlock>,
         widthPx: Int,
+        heightPx: Int,
         appearance: OverlayAppearance
     ): BlockItem? {
         val style = block.style ?: AdaptiveOverlayPolicy.fallback()
@@ -4109,10 +4149,33 @@ class CaptureService : Service() {
         val probePaint = makeTextPaint(style.textColor, maxFontPx, bold = true)
         val naturalWidth =
             ceil(probePaint.measureText(block.translated)).toInt() + ceil(padX * 2f).toInt()
+        // 가로 동영상 자막(세로로 안 겹치는 1~2줄)은 좌우 여유를 대칭으로 써서 줄바꿈을 줄입니다.
+        val noSideBySide = blocks.all { other ->
+            other === block || other.rect.bottom <= rect.top || other.rect.top >= rect.bottom
+        }
+        val videoLandscapeWide = videoAuto && widthPx > heightPx && blocks.size <= 2 && noSideBySide
+        val effectiveAvailableWidth = if (videoLandscapeWide) {
+            max(availableWidth, (widthPx - edgeMarginPx * 2).coerceAtLeast(baseWidth))
+        } else {
+            availableWidth
+        }
         val boxWidth = min(
-            availableWidth.toFloat(),
+            effectiveAvailableWidth.toFloat(),
             max(baseWidth.toFloat(), naturalWidth.toFloat())
         ).coerceAtLeast(16f)
+        var boxLeft = left.toFloat()
+        if (videoLandscapeWide && boxWidth > baseWidth.toFloat()) {
+            val centeredLeft = (left + right - boxWidth) / 2f
+            boxLeft = centeredLeft.coerceIn(
+                edgeMarginPx.toFloat(),
+                (widthPx - edgeMarginPx - boxWidth).coerceAtLeast(edgeMarginPx.toFloat())
+            )
+            // 확장 후에도 원문 자막 왼쪽/오른쪽 끝을 완전히 덮도록 보정합니다.
+            if (boxLeft > left.toFloat()) boxLeft = left.toFloat()
+            if (boxLeft + boxWidth < right.toFloat()) {
+                boxLeft = (right.toFloat() - boxWidth).coerceAtLeast(edgeMarginPx.toFloat())
+            }
+        }
         val textWidth = (boxWidth - padX * 2f).toInt().coerceAtLeast(16)
         // v1.31: 번역문이 길어 상자가 세로로 커질 때 바로 아래 블록(날짜·다음 제목)과
         // 겹치지 않도록 가용 높이를 계산해, 그 안에서 글자 크기를 줄입니다.
@@ -4169,9 +4232,18 @@ class CaptureService : Service() {
         val boxHeight = BlockTextLayout.boxHeightFor(
             contentHeight, padY, baseHeight.toFloat()
         )
+        // 가로 전체 화면 하단 자막이 2줄 이상일 때 화면 아래로 내려가 잘리지 않도록 위로 끌어올립니다.
+        val topMarginPx = dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP) + 1f
+        val bottomMarginPx = max(dp(12f), dp(AdaptiveOverlaySpec.SCREEN_EDGE_MARGIN_DP)) + 1f
+        var boxTop = top.toFloat()
+        val maxBottom = if (heightPx > 0) heightPx - bottomMarginPx else Float.MAX_VALUE
+        if (boxTop + boxHeight > maxBottom) {
+            boxTop = max(topMarginPx, maxBottom - boxHeight)
+        }
+        val boxBottom = min(maxBottom, boxTop + boxHeight).coerceAtLeast(boxTop + 1f)
         val box = RectF(
-            left.toFloat(), top.toFloat(),
-            left + boxWidth, top + boxHeight
+            boxLeft, boxTop,
+            boxLeft + boxWidth, boxBottom
         )
         return makeBlockItem(
             block, box, layout, strokeLayout, padX, padY,

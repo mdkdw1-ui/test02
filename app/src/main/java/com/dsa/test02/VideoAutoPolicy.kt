@@ -33,7 +33,10 @@ object VideoAutoPolicy {
     const val INTERVAL_MS = 650L
 
     /** 오버레이를 숨긴 뒤 SurfaceFlinger가 숨겨진 프레임을 합성할 최소 대기 시간(ms). */
-    const val HIDE_SETTLE_MS = 64L
+    const val HIDE_SETTLE_MS = 36L
+
+    /** 번역 상자가 이미 떠 있을 때의 확인 주기(ms). 깜빡임을 크게 줄입니다. */
+    const val SHOWN_INTERVAL_MS = 1_100L
 
     /** 하단 자막 영역의 높이 비율(화면 아래쪽 42%). */
     const val SUBTITLE_BOTTOM_RATIO = 0.42f
