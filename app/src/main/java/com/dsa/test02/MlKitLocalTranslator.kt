@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit
  * 참고(overlay-translator: MlKitOnDeviceTranslator / MlKitSourceModelPolicy /
  * MlKitModelDownloadPolicy):
  * - ML Kit Translate는 원문 언어를 명시해야 하므로, '자동'은 OCR 글자 종류로
- *   고른 언어([LanguageCatalog.resolveSource])를 넘겨받습니다.
+ *   고른 언어를 넘겨받습니다. v1.41부터 '자동' 해석은 [AutoLanguageGuard]를 거쳐
+ *   짧은 라틴 UI 라벨이 희귀 언어로 오판되는 것을 막습니다.
  * - 언어 모델은 언어별로 한 번만 받으면 인터넷·방화벽 없이 로컬에서 번역합니다.
  * - 최초 모델 다운로드는 Google 서버를 쓰므로 중국 망에서는 막힐 수 있습니다.
  *   그래서 다운로드 실패를 정상적인 실패로 돌려주고, 호출 쪽(자동 엔진)이
@@ -47,6 +48,8 @@ object MlKitLocalTranslator {
         targetCode: String,
         allowDownload: Boolean
     ): String? {
+        // v1.41: 'auto'는 ML Kit가 지원하지 않으며(태그 빈 문자열), 카탈로그 밖 희귀 언어도 거부합니다.
+        if (LanguageCatalog.normalizeSource(sourceCode) == LanguageCatalog.AUTO) return null
         val source = LanguageCatalog.mlKitTag(sourceCode)
         val target = LanguageCatalog.mlKitTag(targetCode)
         if (source.isEmpty() || target.isEmpty()) return null
@@ -73,6 +76,7 @@ object MlKitLocalTranslator {
 
     /** 이 언어쌍을 지금 로컬로 번역할 수 있는지(모델이 기기에 있는지) 확인합니다. */
     fun isReady(sourceCode: String, targetCode: String): Boolean {
+        if (LanguageCatalog.normalizeSource(sourceCode) == LanguageCatalog.AUTO) return false
         val source = LanguageCatalog.mlKitTag(sourceCode)
         val target = LanguageCatalog.mlKitTag(targetCode)
         if (source.isEmpty() || target.isEmpty()) return false

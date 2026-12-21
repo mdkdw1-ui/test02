@@ -78,6 +78,15 @@ object AutoRegionPolicy {
     /** 드래그한 픽셀 사각형이 이보다 작으면 무시합니다(v1.33 부분 번역 기준과 같은 40px). */
     const val MIN_DRAG_PX = 40
 
+    /**
+     * v1.41: 지정 영역 번역 엄격 필터 — OCR 블록이 영역 안에 있어야 할 최소 면적 비율.
+     * 블록 중심이 영역 밖이거나 영역 안에 절반도 들어오지 않으면 번역하지 않습니다.
+     */
+    const val MIN_BLOCK_INSIDE_RATIO = 0.5f
+
+    /** v1.41: 지정 영역이 화면에서 가질 수 있는 최대 비율(1.0 = 화면 전체). */
+    const val MAX_REGION_SPAN = 1.0f
+
     const val MENU_LABEL = "지정 영역 자동 번역"
     const val MENU_TRAILING_IDLE = "영역 지정"
     const val MENU_TRAILING_ON = "켜짐"
@@ -138,6 +147,91 @@ object AutoRegionPolicy {
                 VideoAutoPolicy.cropRect(VideoAutoPolicy.AREA_SUBTITLE, width, height)
         }
         return VideoAutoPolicy.cropRect(mode, width, height)
+    }
+
+    // ---------------------------------------------------- v1.41 엄격한 영역 필터
+
+    /** 중심점이 영역 안(경계 포함)인지. */
+    fun centerInside(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        region: VideoAutoPolicy.Box
+    ): Boolean {
+        if (right <= left || bottom <= top) return false
+        val cx = (left + right) / 2f
+        val cy = (top + bottom) / 2f
+        return cx >= region.left && cx <= region.right && cy >= region.top && cy <= region.bottom
+    }
+
+    /** 블록([left..right]×[top..bottom]) 면적 중 [region] 안에 들어오는 비율(0~1). */
+    fun insideRatio(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        region: VideoAutoPolicy.Box
+    ): Float {
+        val w = right - left
+        val h = bottom - top
+        if (w <= 0 || h <= 0) return 0f
+        val iw = min(right, region.right) - max(left, region.left)
+        val ih = min(bottom, region.bottom) - max(top, region.top)
+        if (iw <= 0 || ih <= 0) return 0f
+        return (iw.toLong() * ih.toLong()).toFloat() / (w.toLong() * h.toLong()).toFloat()
+    }
+
+    /**
+     * v1.41: OCR 블록이 지정 영역 안 블록인지 엄격하게 판정합니다.
+     * - 상자가 유효해야 하고,
+     * - 상자 중심이 영역 안에 있어야 하며,
+     * - 면적의 [minInsideRatio] 이상이 영역 안에 들어와야 합니다.
+     * 전체 화면 모드([VideoAutoPolicy.AREA_FULL])에서는 이 필터를 쓰지 않습니다.
+     */
+    fun isStrictlyInside(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        region: VideoAutoPolicy.Box,
+        minInsideRatio: Float = MIN_BLOCK_INSIDE_RATIO
+    ): Boolean {
+        if (region.width <= 0 || region.height <= 0) return false
+        if (!centerInside(left, top, right, bottom, region)) return false
+        return insideRatio(left, top, right, bottom, region) >= minInsideRatio.coerceIn(0f, 1f)
+    }
+
+    /** 상자가 지정 영역 안에 완전히 들어오는지(경계 포함). */
+    fun isFullyInside(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        region: VideoAutoPolicy.Box
+    ): Boolean = left >= region.left && top >= region.top && right <= region.right && bottom <= region.bottom
+
+    /** v1.41: 블록 목록 중 지정 영역 안에 엄격히 들어오는 블록의 인덱스만 골라 냅니다. */
+    fun strictInsideIndices(blocks: List<ScreenBox>, region: VideoAutoPolicy.Box, minInsideRatio: Float = MIN_BLOCK_INSIDE_RATIO): List<Int> =
+        blocks.mapIndexedNotNull { index, box ->
+            if (isStrictlyInside(box.left, box.top, box.right, box.bottom, region, minInsideRatio)) index else null
+        }
+
+    /**
+     * v1.41: 지정 영역 번역에서 영역 밖으로 새는 것을 막기 위한 최종 확인.
+     * 요청 영역([requested])이 있으면 전체 화면 설정과 무관하게 항상 그 영역을 씁니다.
+     */
+    fun effectiveCropForRequest(
+        requestedRegion: ScreenBox?,
+        fullWidth: Int,
+        fullHeight: Int
+    ): VideoAutoPolicy.Box? {
+        if (requestedRegion == null) return null
+        if (fullWidth <= 0 || fullHeight <= 0) return null
+        val w = fullWidth
+        val h = fullHeight
+        val clamped = requestedRegion.clampTo(w, h)
+        return VideoAutoPolicy.Box(clamped.left, clamped.top, clamped.right, clamped.bottom)
     }
 
     fun startMessage(region: RegionFraction?): String =

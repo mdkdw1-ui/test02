@@ -101,6 +101,74 @@ object BlockTapSpec {
 }
 
 /**
+ * v1.41: 번역 블록 탭 제스처 가드(순수 Kotlin 상태 기계).
+ *
+ * `ACTION_DOWN` 시점에 오버레이·히트 영역을 먼저 지워 버리면 뒤이어 오는 `ACTION_UP`
+ * 탭(원문 토글·복사·확대)이 씹힙니다. 이 상태 기계는
+ * - `onDown`에서 누름 상태만 기록하고 **아무것도 지우지 않습니다**.
+ * - `onUp`에서 짧은 탭과 길게 누르기를 구분해 [Action]을 돌려줍니다.
+ * - 손가락이 [BlockTapSpec.TOUCH_SLOP_PX] 넘게 움직였거나 취소되면 탭을 발동하지 않습니다.
+ * - [isPending]이 true인 동안은 아직 `ACTION_UP`을 기다리는 중이므로 호출 쪽이 이 창을
+ *   지우지 않도록 판단할 수 있습니다.
+ *
+ * Android 클래스에 기대지 않아 JVM 단위 테스트([V141LogicTest])로 검증합니다.
+ */
+class BlockTapGuard(
+    private val longPressMs: Long = BlockTapSpec.LONG_PRESS_MS
+) {
+    enum class Action { NONE, TAP, LONG_PRESS }
+
+    var pressed: Boolean = false
+        private set
+
+    private var downAtMs: Long = 0L
+    private var downX: Float = 0f
+    private var downY: Float = 0f
+    private var moved: Boolean = false
+    private var consumed: Boolean = false
+
+    /** `ACTION_DOWN` — 누름 상태를 기록할 뿐 히트 영역·오버레이를 지우지 않습니다. */
+    fun onDown(atMs: Long, x: Float, y: Float) {
+        pressed = true
+        downAtMs = atMs
+        downX = x
+        downY = y
+        moved = false
+        consumed = false
+    }
+
+    /** `ACTION_MOVE` — 탭 허용치를 넘으면 드래그로 표시합니다. */
+    fun onMove(x: Float, y: Float) {
+        if (!pressed) return
+        if (BlockTapSpec.moved(downX, downY, x, y)) moved = true
+    }
+
+    /** `ACTION_UP` — 짧은 탭이면 [Action.TAP], 길게 누르기면 [Action.LONG_PRESS]를 돌려줍니다. */
+    fun onUp(atMs: Long, x: Float, y: Float): Action {
+        if (!pressed) return Action.NONE
+        pressed = false
+        if (consumed || moved || BlockTapSpec.moved(downX, downY, x, y)) return Action.NONE
+        consumed = true
+        return if (BlockTapSpec.isLongPress(downAtMs, atMs, longPressMs)) Action.LONG_PRESS else Action.TAP
+    }
+
+    /** `ACTION_CANCEL` — 탭을 버립니다. */
+    fun onCancel() {
+        pressed = false
+        moved = false
+    }
+
+    /** 아직 손을 떼지 않아 `ACTION_UP`을 기다리는 중인지(이 창을 지우면 탭이 씹힘). */
+    fun isPending(): Boolean = pressed
+
+    fun reset() {
+        pressed = false
+        moved = false
+        consumed = false
+    }
+}
+
+/**
  * v1.26: 결과 창에서 원문 ↔ 번역문을 오가기 위한 상태.
  *
  * 전체 번역 결과 창은 번역문만 보여 주었습니다. v1.26은 OCR 원문을 함께 기억해

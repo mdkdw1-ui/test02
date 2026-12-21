@@ -51,7 +51,8 @@ object TranslationClient {
     fun cached(text: String, config: TranslationConfig): String? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
-        val source = LanguageCatalog.resolveSource(config.sourceLang, trimmed)
+        // v1.41: 'auto'는 짧은 라틴 라벨 오판 방지 가드를 거쳐 원문 언어를 정합니다.
+        val source = AutoLanguageGuard.resolve(config.sourceLang, trimmed)
         if (source == config.targetLang) return trimmed
         return cache.get(key(trimmed, config, source))
     }
@@ -60,7 +61,7 @@ object TranslationClient {
     fun translate(text: String, config: TranslationConfig): String? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
-        val source = LanguageCatalog.resolveSource(config.sourceLang, trimmed)
+        val source = AutoLanguageGuard.resolve(config.sourceLang, trimmed)
         if (source == config.targetLang) return trimmed
         cached(trimmed, config)?.let { return it }
         // v1.37: URL·이메일·날짜·금액·소수·버전 번호와 용어집 용어를 플레이스홀더로 보호해 번역합니다.
@@ -209,10 +210,15 @@ object TranslationClient {
 
             val byMasked = LinkedHashMap<String, MutableList<PendingOriginal>>()
             val sourceByMasked = HashMap<String, String>()
+            // v1.41: 같은 화면 묶음의 긴 라틴 줄들로 화면 지배 언어를 먼저 구해,
+            // 짧은 라틴 UI 라벨(OK·Save·Menu·Cancel 등)이 희귀 언어로 오판되지 않게 합니다.
+            val dominantLatin = if (
+                LanguageCatalog.normalizeSource(config.sourceLang) == LanguageCatalog.AUTO
+            ) AutoLanguageGuard.dominantLatinLanguage(pending) else null
             for (text in pending) {
                 val protectNums = TranslationEngines.normalize(config.engine) == TranslationEngines.AI
                 val prepared = prepareForTranslation(text, protectBareNumbers = protectNums)
-                val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+                val source = AutoLanguageGuard.resolve(config.sourceLang, text, dominantLatin)
                 if (!TextProtectionPolicy.hasTranslatableContent(prepared)) {
                     // 보호 토큰뿐이면 번역 요청 없이 바로 원복합니다(용어집은 적용됨).
                     val final = restoreForTranslation(prepared.masked, prepared)
@@ -245,7 +251,7 @@ object TranslationClient {
                 }
             }
             val sourceResolver: (String) -> String = { masked ->
-                sourceByMasked[masked] ?: LanguageCatalog.resolveSource(config.sourceLang, masked)
+                sourceByMasked[masked] ?: AutoLanguageGuard.resolve(config.sourceLang, masked)
             }
             var remaining: List<String> = byMasked.keys.toList()
             if (TranslationEngines.usesLocalFirst(config.engine)) {

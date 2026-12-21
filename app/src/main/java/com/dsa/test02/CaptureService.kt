@@ -93,6 +93,8 @@ class CaptureService : Service() {
     private var resultView: ScrollView? = null
     // v1.29: 번역 블록마다 작은 창 하나(전체 화면 창 + NOT_TOUCHABLE 은 시스템이 알파를 0.8로 깎음)
     private val blockWindows = ArrayList<BlockWindow>()
+    // v1.41: 손가락을 누르고 있는 블록 창은 ACTION_UP 탭이 끝날 때까지 지우지 않고 잠시 보류합니다.
+    private val pendingTapRemoval = ArrayList<BlockCardView>()
     private var blockOverlaySignature = 0L
     // v1.30: 접근성 서비스가 연결되고 '카드 복사'가 꺼져 있으면 전체 화면 한 창(TYPE_ACCESSIBILITY_OVERLAY)
     private var accessibilityOverlayView: BlockOverlayView? = null
@@ -1077,6 +1079,8 @@ class CaptureService : Service() {
         var work = bitmap
         var offsetY = if (cropFrame == null) 0 else topFrame
         var offsetX = if (cropFrame == null) 0 else leftFrame
+        // v1.41: 지정 영역(custom)이면 OCR 블록도 이 영역 안에 엄격히 들어온 것만 번역합니다.
+        var scopeBounds: VideoAutoPolicy.Box? = if (customCrop) cropFrame else null
         if (captureWidth > 0 && captureHeight > 0 &&
             FrameSizePolicy.mismatch(frameWidth, frameHeight, captureWidth, captureHeight)
         ) {
@@ -1092,6 +1096,7 @@ class CaptureService : Service() {
             }
             offsetX = if (scaledCrop == null) 0 else scaledCrop.left
             offsetY = if (scaledCrop == null) 0 else scaledCrop.top
+            if (customCrop) scopeBounds = scaledCrop
         }
         val ocrBitmap = work
         val config = TranslationConfigStore.load(videoPrefs())
@@ -1147,16 +1152,26 @@ class CaptureService : Service() {
                     )
                 }
             }
-            val signature = VideoAutoPolicy.signature(
-                shifted.map { VideoAutoPolicy.TextLine(it.text, it.rect.left, it.rect.top) }
+            val scope = scopeBounds
+            val scoped = if (scope != null) {
+                shifted.filter { line ->
+                    AutoRegionPolicy.isStrictlyInside(
+                        line.rect.left, line.rect.top, line.rect.right, line.rect.bottom, scope
+                    )
+                }
+            } else {
+                shifted
+            }
+            val scopedSignature = VideoAutoPolicy.signature(
+                scoped.map { VideoAutoPolicy.TextLine(it.text, it.rect.left, it.rect.top) }
             )
-            when (videoTracker.onOcr(signature)) {
+            when (videoTracker.onOcr(scopedSignature)) {
                 VideoSubtitleTracker.Decision.TRANSLATE -> {
                     videoPendingEmptyCheck = false
                     val generation = videoGate.begin()
                     // 사용자가 지정한 원문 언어 설정을 그대로 유지합니다.
                     Translator.translateBlocks(
-                        shifted,
+                        scoped,
                         config,
                         onUpdate = { blocks, _ ->
                             if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
@@ -3152,6 +3167,15 @@ class CaptureService : Service() {
         val partialPref = getSharedPreferences(TranslationConfigStore.PREFS, MODE_PRIVATE)
             .getBoolean("partial", false)
         val region = requestedRegion ?: if (partialPref) centerRegion(full.width, full.height) else null
+        // v1.41: 요청 영역이 있으면 전체 화면 설정·부분 번역 설정과 무관하게 이 영역만 씁니다.
+        // OCR 블록도 이 상자 안에 엄격히 들어온 것만 남기기 위한 범위입니다.
+        val regionScope = if (region != null) {
+            val l = region.left.coerceIn(0, full.width - 1)
+            val t = region.top.coerceIn(0, full.height - 1)
+            val w = region.width().coerceIn(1, full.width - l)
+            val h = region.height().coerceIn(1, full.height - t)
+            VideoAutoPolicy.Box(l, t, l + w, t + h)
+        } else null
 
         val target = if (region == null) {
             full
@@ -3164,8 +3188,9 @@ class CaptureService : Service() {
             if (cropped !== full) runCatching { full.recycle() }
             cropped
         }
-        val offsetX = region?.left ?: 0
-        val offsetY = region?.top ?: 0
+        // v1.41: 클램프한 실제 자르기 영역의 왼쪽/위를 써야 화면 밖 좌표가 섞여도 오프셋이 어긋나지 않습니다.
+        val offsetX = regionScope?.left ?: 0
+        val offsetY = regionScope?.top ?: 0
 
         val fingerprint = fingerprintOf(target)
         val sameScreen = hasFingerprint && FrameFingerprint.isSameScreen(fingerprint, lastFingerprint)
@@ -3233,8 +3258,17 @@ class CaptureService : Service() {
                         )
                     }
                 }
+                val scoped = if (regionScope != null) {
+                    shifted.filter { line ->
+                        AutoRegionPolicy.isStrictlyInside(
+                            line.rect.left, line.rect.top, line.rect.right, line.rect.bottom, regionScope
+                        )
+                    }
+                } else {
+                    shifted
+                }
                 Translator.translateBlocks(
-                    shifted,
+                    scoped,
                     config,
                     onUpdate = { blocks, _ ->
                         if (blocks.isNotEmpty() && gate.isCurrent(token)) {
@@ -3271,7 +3305,7 @@ class CaptureService : Service() {
                                 }
                             } else {
                                 showBlocks(blocks)
-                                val note = TranslateOutcome.partialNote(failures, shifted.size)
+                                val note = TranslateOutcome.partialNote(failures, scoped.size)
                                 val line = statusText(ocrMs, translateMs, blocks.size, failures)
                                 showStatus(
                                     if (note.isEmpty()) line else "$line · $note",
@@ -4293,7 +4327,10 @@ class CaptureService : Service() {
         )
         // v1.36: 테마·불투명도·글자 크기 배율·원문 함께 보기
         val fontScale = OverlayAppearancePolicy.fontScaleFactor(appearance.fontScale)
-        val minFontPx = blockMinFontPx * fontScale
+        // v1.41: 글자 80% 배율·작은 상자에서도 절대 최소 가독 하한(8.5dp)을 지킵니다.
+        val minFontPx = ReadableFontPolicy.scaledMinFontPx(
+            blockMinFontPx, resources.displayMetrics.density, fontScale
+        )
         val themeColors = OverlayAppearancePolicy.cardColors(appearance.theme, appearance.bgOpacity)
         val maxFontPx = max(sourceLineHeightPx * 0.82f * fontScale, minFontPx)
         val showOriginal = appearance.bilingual &&
@@ -4345,7 +4382,7 @@ class CaptureService : Service() {
         val originalLayout = if (showOriginal) {
             val origPaint = makeTextPaint(
                 themeColors.dimText,
-                max(plan.fontPx * 0.72f, minFontPx * 0.8f),
+                ReadableFontPolicy.secondaryFontPx(plan.fontPx, minFontPx, resources.displayMetrics.density),
                 bold = false
             )
             buildLayout(block.original, origPaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT)
@@ -4402,7 +4439,10 @@ class CaptureService : Service() {
         val rect = block.rect
         // v1.36: 글자 크기 배율·원문 함께 보기
         val fontScale = OverlayAppearancePolicy.fontScaleFactor(appearance.fontScale)
-        val minFontPx = blockMinFontPx * fontScale
+        // v1.41: 글자 배율과 관계없이 절대 최소 가독 하한(8.5dp)을 보장합니다.
+        val minFontPx = ReadableFontPolicy.scaledMinFontPx(
+            blockMinFontPx, resources.displayMetrics.density, fontScale
+        )
         val showOriginal = appearance.bilingual &&
             block.original.isNotBlank() && block.original != block.translated
         // v1.29: 병합된 문단은 개별 원문 줄 상자까지 모두 덮도록 합집합을 구합니다.
@@ -4521,7 +4561,11 @@ class CaptureService : Service() {
         }
         val originalColor = (style.textColor and 0x00FFFFFF) or 0xCC000000.toInt()
         val originalLayout = if (showOriginal) {
-            val origPaint = makeTextPaint(originalColor, max(fontPx * 0.72f, 8f), bold = false)
+            val origPaint = makeTextPaint(
+                originalColor,
+                ReadableFontPolicy.secondaryFontPx(fontPx, minFontPx, resources.displayMetrics.density),
+                bold = false
+            )
             buildLayout(block.original, origPaint, textWidth, AdaptiveOverlaySpec.LINE_SPACING_MULT)
         } else {
             null
@@ -4699,10 +4743,13 @@ class CaptureService : Service() {
         private val shadowSpreadPx = context.dp(BlockOverlayStyle.SHADOW_SPREAD_DP)
         private val originalGapPx = context.dp(OverlayAppearancePolicy.BILINGUAL_GAP_DP)
         private val shadowRect = RectF()
-        private var downAt = 0L
-        private var downX = 0f
-        private var downY = 0f
-        private var dragging = false
+        // v1.41: ACTION_DOWN 에서는 아무것도 지우지 않고 ACTION_UP 까지 누름 상태를 유지합니다.
+        private val tapGuard = BlockTapGuard()
+        private var pressedBlock: TranslatedBlock? = null
+        var onTouchFinished: (() -> Unit)? = null
+
+        /** v1.41: 손가락을 누르고 있어 탭이 아직 끝나지 않았는지(이 창을 지우면 탭이 씹힘). */
+        fun hasPendingTap(): Boolean = tapGuard.isPending()
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -4752,28 +4799,36 @@ class CaptureService : Service() {
          * 한 번 탭 = 번역문 복사, 길게 누르기 = 원문 복사. 꺼져 있으면 터치를 소비하지 않습니다.
          */
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (!tapEnabled) return false
+            if (!tapEnabled && !tapGuard.isPending()) return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downAt = SystemClock.uptimeMillis()
-                    downX = event.rawX
-                    downY = event.rawY
-                    dragging = false
+                    if (!tapEnabled) return false
+                    // v1.41: 누름만 기록합니다. 여기서 창·히트 영역을 지우면 ACTION_UP 탭이 씹힙니다.
+                    tapGuard.onDown(SystemClock.uptimeMillis(), event.rawX, event.rawY)
+                    // 탭 도중 블록이 갱신되어도 처음 누른 블록을 그대로 동작하게 고정합니다.
+                    pressedBlock = item?.block
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!dragging && BlockTapSpec.moved(downX, downY, event.rawX, event.rawY)) {
-                        dragging = true
-                    }
+                    tapGuard.onMove(event.rawX, event.rawY)
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!dragging && !BlockTapSpec.moved(downX, downY, event.rawX, event.rawY)) {
-                        item?.let { onTap(it.block, BlockTapSpec.isLongPress(downAt, SystemClock.uptimeMillis())) }
+                    val action = tapGuard.onUp(SystemClock.uptimeMillis(), event.rawX, event.rawY)
+                    val block = pressedBlock
+                    pressedBlock = null
+                    if (action != BlockTapGuard.Action.NONE && block != null) {
+                        onTap(block, action == BlockTapGuard.Action.LONG_PRESS)
                     }
+                    onTouchFinished?.invoke()
                     return true
                 }
-                MotionEvent.ACTION_CANCEL -> return true
+                MotionEvent.ACTION_CANCEL -> {
+                    tapGuard.onCancel()
+                    pressedBlock = null
+                    onTouchFinished?.invoke()
+                    return true
+                }
             }
             return super.onTouchEvent(event)
         }
@@ -4998,8 +5053,7 @@ class CaptureService : Service() {
         val plan = CaptureExclusionPolicy.planWindowReuse(blockWindows.size, items.size)
         if (plan.removeCount > 0) {
             for (i in blockWindows.size - 1 downTo plan.updateCount) {
-                removeOverlayImmediate(blockWindows[i].view)
-                blockWindows.removeAt(i)
+                removeBlockWindowAt(i)
             }
         }
         for (index in 0 until plan.updateCount) {
@@ -5087,9 +5141,30 @@ class CaptureService : Service() {
         }
     }
 
+    /** v1.41: 블록 창 하나를 뗍니다. 손가락이 누르고 있는 중이면 ACTION_UP 이 끝난 뒤로 미룹니다. */
+    private fun removeBlockWindowAt(index: Int) {
+        val window = blockWindows.removeAt(index)
+        val view = window.view
+        if (view.hasPendingTap()) {
+            if (!pendingTapRemoval.contains(view)) {
+                pendingTapRemoval.add(view)
+                view.onTouchFinished = {
+                    mainHandler.post {
+                        if (pendingTapRemoval.remove(view)) removeOverlayImmediate(view)
+                    }
+                }
+            }
+            return
+        }
+        removeOverlayImmediate(view)
+    }
+
     private fun clearBlockWindows() {
         for (window in blockWindows) removeOverlayImmediate(window.view)
         blockWindows.clear()
+        // v1.41: 탭 종료를 기다리던 창도 함께 정리합니다.
+        for (view in pendingTapRemoval) removeOverlayImmediate(view)
+        pendingTapRemoval.clear()
     }
 
     /** v1.30: '카드 복사' 설정을 바꾸면 블록 창 탭 처리와 렌더 방식(접근성/블록 창)을 함께 갱신합니다. */
@@ -5186,7 +5261,7 @@ class CaptureService : Service() {
         panel.addView(headerRow)
         if (showBoth) {
             panel.addView(TextView(this).apply {
-                this.text = "원문 · ${LanguageCatalog.displayName(LanguageCatalog.resolveSource(ProjectionHolder.config.sourceLang, original.orEmpty()))}"
+                this.text = "원문 · ${LanguageCatalog.displayName(AutoLanguageGuard.resolve(ProjectionHolder.config.sourceLang, original.orEmpty()))}"
                 setTextColor(dimColor)
                 textSize = 11f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)

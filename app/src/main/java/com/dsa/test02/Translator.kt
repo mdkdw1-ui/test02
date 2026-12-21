@@ -661,13 +661,14 @@ object Translator {
     ) {
         val started = SystemClock.elapsedRealtime()
         Thread({
-            if (LanguageCatalog.resolveSource(config.sourceLang, text) == config.targetLang) {
+            // v1.41: 자동 감지는 짧은 라틴 라벨 가드([AutoLanguageGuard])를 거칩니다.
+            if (AutoLanguageGuard.resolve(config.sourceLang, text) == config.targetLang) {
                 onDone(text, SystemClock.elapsedRealtime() - started)
                 return@Thread
             }
             val glossary = if (GlossaryHolder.enabled) GlossaryHolder.glossary else null
             val prepared = TextProtectionPolicy.prepare(text, glossary)
-            val source = LanguageCatalog.resolveSource(config.sourceLang, text)
+            val source = AutoLanguageGuard.resolve(config.sourceLang, text)
             val chunks = mergeOpenPlaceholderChunks(TextChunker.chunk(prepared.masked))
             val builder = StringBuilder()
             var failed = 0

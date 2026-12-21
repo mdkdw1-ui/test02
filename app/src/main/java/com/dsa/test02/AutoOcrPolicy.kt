@@ -632,9 +632,12 @@ object AutoOcrPolicy {
             if (kept.any { overlaps(it, candidate) }) continue
             kept.add(candidate)
         }
+        // v1.41: 같은 프레임의 라틴 줄들로 지배 언어를 먼저 구해, 짧은 라틴 UI 라벨이
+        // 엉뚱한 언어로 판정되거나 타겟 언어로 오인돼 빠지지 않게 합니다.
+        val dominantLatin = AutoLanguageGuard.dominantLatinLanguage(kept.map { it.text })
         val translated = kept.filter { candidate ->
             // 한 관리자 인식기 결과가 통째로 한 언어로 판별되면 그 언어로 번역합니다.
-            LanguageCatalog.detectLanguage(candidate.text) != target
+            AutoLanguageGuard.resolve(LanguageCatalog.AUTO, candidate.text, dominantLatin) != target
         }
         return Selection(
             lines = translated.sortedWith(compareBy({ it.top }, { it.left }, { it.right }, { it.bottom })),

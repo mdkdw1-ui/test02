@@ -81,7 +81,9 @@ class StickyOcrPolicy(
         if (kind !in kinds) return false
         val meaningful = texts.filter { AutoOcrPolicy.isMeaningful(it) }
         if (meaningful.isEmpty()) return false
-        val detected = LanguageCatalog.detectLanguage(meaningful.joinToString("\n"))
+        val joined = meaningful.joinToString("\n")
+        // v1.41: 짧은 라틴 라벨이 희귀 언어로 오판되지 않도록 공통 가드를 거칩니다.
+        val detected = AutoLanguageGuard.resolve(LanguageCatalog.AUTO, joined)
         return detected == expectedLanguage(kind)
     }
 
