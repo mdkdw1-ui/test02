@@ -714,6 +714,9 @@ class CaptureService : Service() {
      */
     private fun handleVideoFrame(image: Image?, session: Long, area: String) {
         if (image == null) {
+            // 프레임 획득 실패 시 다음 회차에 큐를 비우고 빠른 주기(INTERVAL_MS)로 재시도합니다.
+            videoPendingEmptyCheck = true
+            drainReader()
             videoOcrBusy = false
             restoreVideoOverlays()
             return
@@ -2237,9 +2240,16 @@ class CaptureService : Service() {
                 // 모두 버립니다. 그런 다음 강제 리프레시로 지금 화면의 새 프레임 한 장을 만듭니다.
                 // (v1.25의 "가린 뒤 큐를 비우면 정지 화면의 한 장을 잃는다" 문제는 바로 이어서
                 //  requestScreenRefresh 를 요청하므로 해결됩니다.)
-                if (drainBeforeWait) drainReader()
-                if (finished.get()) return@post
-                waitAgain(refresh = true)
+                if (drainBeforeWait) {
+                    drainReader()
+                    if (finished.get()) return@post
+                    waitAgain(refresh = true)
+                } else {
+                    // 가리기 전에 drainReader()를 마쳤으므로 대기 중 쌓인 깨끗한 프레임을 즉시 꺼냅니다.
+                    // (기존처럼 리스너만 걸고 기다리면 maxImages가 차서 새 콜백이 안 와 타임아웃·고착됨)
+                    if (finished.get()) return@post
+                    grab()
+                }
             }
         }
 
@@ -2260,7 +2270,7 @@ class CaptureService : Service() {
             }
             val image = attempt.getOrNull()
             if (image == null) {
-                waitAgain(refresh = false)
+                waitAgain(refresh = policy.waits == 0)
                 return
             }
             // v1.26: 회전·분할 화면 직후에는 화면 크기와 다른 옛 프레임이 한두 장 들어옵니다.
