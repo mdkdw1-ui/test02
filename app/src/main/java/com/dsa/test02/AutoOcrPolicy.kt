@@ -40,6 +40,12 @@ import kotlin.math.min
  *   후보에서 제외합니다. `selectDetailed(..., frameWidth, frameHeight)` 로 프레임 크기를 넘길 때만 적용합니다.
  * - 정상 일본어·중국어·한국어 자막(1~2줄, 이중 자막, 숫자가 든 날짜·단위·따옴표 포함)은 그대로 통과합니다.
  *
+ * ### v1.42 말줄임/소리표만 남은 껍데기 줄 차단
+ * OCR이 자막의 말줄임(`…`, `......`)을 `ーーー` 나 `・・・` 처럼 소리표·가운데점만으로 읽은 줄이
+ * `kana`(\u3040~\u30FF)로 세어져 번역 대상이 되고, 진짜 자막과 번갈아 잡히며 재번역·깜박임을 만들었습니다.
+ * [isPauseOnlyLine] 으로 실제 글자 없이 소리표·가운데점만 있는 줄을 노이즈로 버립니다([isLikelyOcrNoise]).
+ * `コーヒー` 처럼 소리표가 글자 사이에 든 정상 문장은 그대로 둡니다.
+ *
  * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest], [V138LogicTest], [V139LogicTest])로 검증합니다.
  */
 object AutoOcrPolicy {
@@ -337,6 +343,8 @@ object AutoOcrPolicy {
     fun isLikelyOcrNoise(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
+        // v1.42: 말줄임을 소리표·가운데점만으로 읽은 껍데기 줄(`ーーー`, `・・・`, `……`).
+        if (isPauseOnlyLine(trimmed)) return true
         val c = count(trimmed)
         // v1.39: CJK·한글 줄도 기형 기호·짝 안 맞는 괄호·숫자+고립 CJK 파편이면 노이즈로 봅니다.
         if (c.kana > 0 || c.han > 0 || c.hangul > 0) return isLikelyCjkNoise(trimmed)
@@ -479,6 +487,27 @@ object AutoOcrPolicy {
         return false
     }
 
+    /** v1.42: 소리표·가운데점·말줄임만으로 된 "껍데기" 줄로 볼 수 있는 문자들. */
+    private const val PAUSE_ONLY_CHARS = "ーｰ〜～・･•…‥"
+
+    /**
+     * v1.42: 글자 없이 소리표(`ーーー`)·가운데점(`・・・`)·말줄임(`……`)만 있는 줄인지.
+     * OCR이 말줄임을 `ーーー` 로 읽으면 `kana` 로 세어져 번역 대상이 되고 진짜 자막과 번갈아 잡히며
+     * 재번역·깜박임을 만듭니다. 이런 껍데기 줄은 노이즈로 봅니다.
+     */
+    fun isPauseOnlyLine(text: String): Boolean {
+        var sawPause = false
+        for (ch in text) {
+            if (ch.isWhitespace()) continue
+            if (ch in PAUSE_ONLY_CHARS) {
+                sawPause = true
+                continue
+            }
+            return false
+        }
+        return sawPause
+    }
+
     /**
      * v1.39: CJK(한자·가나)·한글 줄이 배경/워터마크 오인식인지.
      *
@@ -486,11 +515,13 @@ object AutoOcrPolicy {
      * - ASCII 괄호 `()[]{}` 짝이 안 맞으면 노이즈.
      * - 전각 괄호·따옴표 짝이 안 맞더라도 숫자·라틴이 섞였을 때만 노이즈(두 줄로 나뉜 `「` … `」` 보호).
      * - 숫자 토큰·숫자 테두리 사이에 낀 1~3글자 CJK 조각은 노이즈([isIsolatedCjkFragment]).
+     * - v1.42: 글자 없이 소리표·가운데점·말줄임만 있는 껍데기 줄은 노이즈([isPauseOnlyLine]).
      * - 자연스러운 일본어·중국어·한국어 문장과 숫자가 든 날짜·단위·% 표기는 그대로 둡니다.
      */
     fun isLikelyCjkNoise(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
+        if (isPauseOnlyLine(trimmed)) return true
         val c = count(trimmed)
         if (c.han == 0 && c.kana == 0 && c.hangul == 0) return false
         if (trimmed.any { it in BROKEN_CJK_SYMBOLS }) return true

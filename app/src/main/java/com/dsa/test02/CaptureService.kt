@@ -1173,14 +1173,10 @@ class CaptureService : Service() {
                     Translator.translateBlocks(
                         scoped,
                         config,
-                        onUpdate = { blocks, _ ->
-                            if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
-                                blocks.isNotEmpty()
-                            ) {
-                                lastVideoBlocks = blocks
-                                requestVideoRender(blocks, generation, session)
-                            }
-                        },
+                        // v1.42: 여러 줄 자막은 줄마다 번역이 끝나는 대로 그리면 새 자막이 조각조각 달라붙어
+                        // 깜박입니다. 번역이 모두 모인 onDone 에서 한 번만 제자리 갱신해서
+                        // 그 전까지는 이전 자막 상자를 그대로 유지합니다.
+                        onUpdate = { _, _ -> },
                         onDone = { blocks, _, _ ->
                             if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
                                 blocks.isNotEmpty()
@@ -5051,11 +5047,6 @@ class CaptureService : Service() {
             return
         }
         val plan = CaptureExclusionPolicy.planWindowReuse(blockWindows.size, items.size)
-        if (plan.removeCount > 0) {
-            for (i in blockWindows.size - 1 downTo plan.updateCount) {
-                removeBlockWindowAt(i)
-            }
-        }
         for (index in 0 until plan.updateCount) {
             val item = items[index]
             val existing = blockWindows[index]
@@ -5089,6 +5080,13 @@ class CaptureService : Service() {
         if (plan.addCount > 0) {
             for (index in plan.updateCount until items.size) {
                 addBlockWindow(items[index])
+            }
+        }
+        // v1.42: 남는 창은 제자리 갱신이 끝난 뒤에 맨 뒤부터 뗍니다(남는 창이 새 내용으로 바뀌기 전에
+        //   먼저 사라졌다 나타나는 혼합 프레임을 막습니다).
+        if (plan.removeCount > 0) {
+            for (i in blockWindows.size - 1 downTo plan.updateCount) {
+                removeBlockWindowAt(i)
             }
         }
     }

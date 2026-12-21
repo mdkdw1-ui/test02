@@ -1,5 +1,7 @@
 package com.dsa.test02
 
+import java.text.Normalizer
+
 /**
  * 동영상 재생 중 화면·자막을 일정 주기로 자동 번역하는 모드의 순수 규칙(v1.34 → v1.35 속도 개선).
  *
@@ -15,6 +17,8 @@ package com.dsa.test02
  * - 새 자막이 들어오면 세대 번호([VideoSubtitleTracker.lastGeneration])가 올라가고,
  *   늦게 끝난 옛 자막 번역은 서비스가 세대 비교로 버립니다.
  * - 자막이 사라진 화면이 [EMPTY_CLEAR_FRAMES] 번 이어지면 오버레이를 지웁니다([VideoSubtitleTracker.onOcr]).
+ * - v1.42: 같은 자막인데 OCR이 공백·문장부호·깨진 말줄임·1~2글자 오인식으로 매 프레임 조금씩
+ *   다르게 읽는 흔들림은 [SubtitleMatchPolicy] 로 "같은 자막"으로 묶어 재번역·오버레이 교체를 막습니다.
  *
  * Android 클래스에 기대지 않는 순수 코틀린이라 JVM 단위 테스트([V134LogicTest], [V135LogicTest])로 검증합니다.
  */
@@ -122,15 +126,30 @@ object VideoAutoPolicy {
         return Box(0, height - keep, width, height)
     }
 
-    /** 비교용 글자: 소문자로 바꾸고 글자·숫자만 남깁니다(공백·문장부호·줄바꿈 무시). */
+    /**
+     * 비교용 글자: 유니코드 호환 정규화(NFKC)로 전각/반각·호환 문자를 통일하고 소문자로 바꾼 뒤
+     * 글자·숫자만 남깁니다(공백·문장부호·줄바꿈 무시).
+     *
+     * v1.42: OCR이 말줄임(`…`, `...`)을 길게 늘인 소리표(`ーーー`)로 읽는 흔들림은 비교에서 지웁니다.
+     * 두 번 이상 연속된 `ー` 는 떼어 내고, 한 번만 나오는 `ー`(`コーヒー`)는 그대로 둡니다.
+     */
     fun normalizeText(text: String): String {
-        val builder = StringBuilder(text.length)
-        for (ch in text) {
+        val folded = runCatching { Normalizer.normalize(text, Normalizer.Form.NFKC) }.getOrDefault(text)
+        val builder = StringBuilder(folded.length)
+        var prolongedRun = 0
+        for (ch in folded) {
+            if (ch == 'ー') {
+                prolongedRun++
+                continue
+            }
+            if (prolongedRun == 1) builder.append('ー')
+            prolongedRun = 0
             when {
                 ch.isLetterOrDigit() -> builder.append(ch.lowercaseChar())
                 else -> {}
             }
         }
+        if (prolongedRun == 1) builder.append('ー')
         return builder.toString()
     }
 
@@ -148,9 +167,13 @@ object VideoAutoPolicy {
             .joinToString("|")
     }
 
-    /** 새 지문이 비어 있지 않고 직전 지문과 다를 때만 번역합니다. */
+    /**
+     * 새 지문이 비어 있지 않고 직전 지문과 다를 때만 번역합니다.
+     * v1.42: 문자 하나까지 같은지가 아니라 [SubtitleMatchPolicy.isSameSubtitle] 로 본질적으로
+     * 같은 자막(OCR 흔들림 포함)인지 봅니다.
+     */
     fun hasChanged(previous: String, current: String): Boolean =
-        current.isNotEmpty() && current != previous
+        current.isNotEmpty() && !SubtitleMatchPolicy.isSameSubtitle(previous, current)
 
     /**
      * 동영상 모드 프레임 대기 규칙.
@@ -175,9 +198,13 @@ object VideoAutoPolicy {
  *
  * 호출 순서: [reset] → ([onOcr] 반복). [onOcr] 결과
  * - `TRANSLATE`: 새 자막 → [lastGeneration]이 1 올라가고 그 번호로 번역을 요청합니다.
- * - `UNCHANGED`: 같은 자막(배경만 움직임) → 재번역·재렌더링을 건너뜁니다.
+ * - `UNCHANGED`: 같은 자막(배경만 움직임, 또는 v1.42 OCR 문자 흔들림) → 재번역·재렌더링을 건너뜁니다.
  * - `IGNORE_EMPTY`: 글자가 안 읽힌 첫 프레임 → 이전 번역을 그대로 둡니다.
  * - `CLEAR`: 빈 프레임이 연속으로 이어짐 → 자막이 사라진 것이라 상자를 지우고 지문을 비웁니다.
+ *
+ * v1.42: `UNCHANGED` 판정은 문자 하나까지 같은지가 아니라 [SubtitleMatchPolicy.isSameSubtitle] 로
+ * 본질적으로 같은 자막인지 봅니다. 기준 지문([lastSignature])은 마지막으로 **번역한** 자막의
+ * 원래 지문을 그대로 둬, 흔들림이 쌓여 다른 대사로 둔갑하지 않게 합니다.
  */
 class VideoSubtitleTracker(private val emptyFramesToClear: Int = VideoAutoPolicy.EMPTY_CLEAR_FRAMES) {
     enum class Decision { TRANSLATE, UNCHANGED, IGNORE_EMPTY, CLEAR }
@@ -187,6 +214,10 @@ class VideoSubtitleTracker(private val emptyFramesToClear: Int = VideoAutoPolicy
     var lastGeneration: Long = 0L
         private set
     private var emptyStreak = 0
+
+    /** v1.42: 같은 자막의 OCR 흔들림이라며 재번역을 건너뛴 횟수(진단·테스트용). */
+    var suppressedJitterRuns: Int = 0
+        private set
 
     fun onOcr(signature: String): Decision {
         if (signature.isEmpty()) {
@@ -200,6 +231,11 @@ class VideoSubtitleTracker(private val emptyFramesToClear: Int = VideoAutoPolicy
         }
         emptyStreak = 0
         if (signature == lastSignature) return Decision.UNCHANGED
+        if (SubtitleMatchPolicy.isSameSubtitle(lastSignature, signature)) {
+            // 본질적으로 같은 자막(OCR 흔들림) → 재번역·오버레이 교체 없이 기존 번역 유지
+            suppressedJitterRuns++
+            return Decision.UNCHANGED
+        }
         lastSignature = signature
         lastGeneration++
         return Decision.TRANSLATE
@@ -209,5 +245,6 @@ class VideoSubtitleTracker(private val emptyFramesToClear: Int = VideoAutoPolicy
         lastSignature = ""
         lastGeneration = 0L
         emptyStreak = 0
+        suppressedJitterRuns = 0
     }
 }
