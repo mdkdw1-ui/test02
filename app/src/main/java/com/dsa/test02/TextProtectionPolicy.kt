@@ -112,7 +112,7 @@ object TextProtectionPolicy {
      * [text] 를 번역 전처리합니다. [glossary] 가 있으면 해당 용어도 플레이스홀더로 보호합니다.
      * 플레이스홀더가 없으면 [Prepared.masked] == [text] 그대로입니다.
      */
-    fun prepare(text: String, glossary: Glossary? = null): Prepared {
+    fun prepare(text: String, glossary: Glossary? = null, protectBareNumbers: Boolean = true): Prepared {
         if (text.isEmpty()) return Prepared(text, emptyList())
         // 원문에 우연히 `[[#1]]` 같은 문자열이 있으면 마커를 늘려 충돌을 피합니다.
         var marker = "#"
@@ -168,7 +168,7 @@ object TextProtectionPolicy {
         }
 
         // 3단계: 남은 일반 숫자(강한 보호·용어집과 겹치지 않는 곳만).
-        chosen.addAll(selectNonOverlapping(numberCandidates, chosen))
+        if (protectBareNumbers) chosen.addAll(selectNonOverlapping(numberCandidates, chosen))
         if (chosen.isEmpty()) return Prepared(text, emptyList(), marker)
         chosen.sortBy { it.start }
 
@@ -230,8 +230,7 @@ object TextProtectionPolicy {
             val number = index + 1
             val variants = listOf(
                 Regex("\\[\\s*" + escapedMarker + "\\s*" + number + "\\s*\\]"),
-                Regex("\\[\\s*\\[\\s*" + number + "\\s*\\]\\s*\\]"),
-                Regex("\\[\\s*" + number + "\\s*\\]")
+                Regex("\\[\\s*\\[\\s*" + number + "\\s*\\]\\s*\\]")
             )
             for (variant in variants) {
                 val match = variant.find(normalizeWidth(text))

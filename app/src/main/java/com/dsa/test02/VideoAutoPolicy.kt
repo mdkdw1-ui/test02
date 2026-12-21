@@ -30,7 +30,10 @@ object VideoAutoPolicy {
     const val DEFAULT_AREA = AREA_SUBTITLE
 
     /** v1.35 자동 캡처 주기(ms). v1.34의 700ms에서 300ms로 단축합니다. */
-    const val INTERVAL_MS = 300L
+    const val INTERVAL_MS = 650L
+
+    /** 오버레이를 숨긴 뒤 SurfaceFlinger가 숨겨진 프레임을 합성할 최소 대기 시간(ms). */
+    const val HIDE_SETTLE_MS = 64L
 
     /** 하단 자막 영역의 높이 비율(화면 아래쪽 42%). */
     const val SUBTITLE_BOTTOM_RATIO = 0.42f
@@ -133,7 +136,7 @@ object VideoAutoPolicy {
         maxAcquireRetries = 2,
         acquireRetryDelayMs = 8L,
         // 재생 중 동영상은 다음 프레임이 곧 오므로 1×1 리프레시 창은 40ms 뒤에만 붙입니다.
-        refreshDelayMs = 40L
+        refreshDelayMs = 120L
     )
 }
 

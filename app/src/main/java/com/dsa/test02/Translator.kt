@@ -223,16 +223,18 @@ object Translator {
         kindLines: List<KindLine>,
         targetLang: String,
         frameWidth: Int = 0,
-        frameHeight: Int = 0
+        frameHeight: Int = 0,
+        offsetX: Int = 0,
+        offsetY: Int = 0
     ): Pair<List<KindLine>, AutoOcrPolicy.Selection> {
         val candidates = kindLines.mapIndexed { index, kl ->
             AutoOcrPolicy.Candidate(
                 id = index,
                 text = kl.line.text,
-                left = kl.line.rect.left,
-                top = kl.line.rect.top,
-                right = kl.line.rect.right,
-                bottom = kl.line.rect.bottom,
+                left = kl.line.rect.left + offsetX,
+                top = kl.line.rect.top + offsetY,
+                right = kl.line.rect.right + offsetX,
+                bottom = kl.line.rect.bottom + offsetY,
                 kind = kl.kind
             )
         }
@@ -256,6 +258,11 @@ object Translator {
         targetLang: String,
         sticky: StickyOcrPolicy,
         areaMode: String = VideoAutoPolicy.AREA_SUBTITLE,
+        sourceLang: String = LanguageCatalog.AUTO,
+        fullFrameWidth: Int = 0,
+        fullFrameHeight: Int = 0,
+        cropOffsetX: Int = 0,
+        cropOffsetY: Int = 0,
         onDone: (lines: List<RawLine>, elapsedMs: Long) -> Unit
     ) {
         val started = SystemClock.elapsedRealtime()
@@ -266,6 +273,14 @@ object Translator {
             bitmap
         }
         val image = InputImage.fromBitmap(input, 0)
+        val wmFullWidth = if (fullFrameWidth > 0) {
+            if (plan.isScaled) (fullFrameWidth / plan.scaleX).toInt() else fullFrameWidth
+        } else plan.width
+        val wmFullHeight = if (fullFrameHeight > 0) {
+            if (plan.isScaled) (fullFrameHeight / plan.scaleY).toInt() else fullFrameHeight
+        } else plan.height
+        val wmOffsetX = if (fullFrameWidth > 0 && plan.isScaled) (cropOffsetX / plan.scaleX).toInt() else cropOffsetX
+        val wmOffsetY = if (fullFrameHeight > 0 && plan.isScaled) (cropOffsetY / plan.scaleY).toInt() else cropOffsetY
         fun finish(picked: List<KindLine>) {
             if (input !== bitmap) input.recycle()
             val lines = picked.map { it.line }
@@ -289,9 +304,19 @@ object Translator {
             }
             onDone(mapped, SystemClock.elapsedRealtime() - started)
         }
+        // 사용자가 원문 언어를 명시했으면 Sticky/자동감지 대신 해당 인식기 하나만 실행합니다.
+        val explicitSource = LanguageCatalog.normalizeSource(sourceLang)
+        if (explicitSource != LanguageCatalog.AUTO) {
+            val explicitKind = LanguageCatalog.ocrKind(explicitSource)
+            recognizeKinds(listOf(explicitKind), image) { flat ->
+                val (picked, _) = selectKindLines(flat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY)
+                finish(picked)
+            }
+            return
+        }
         fun probeAll() {
             recognizeKinds(sticky.kinds, image) { flat ->
-                val (picked, selection) = selectKindLines(flat, targetLang, plan.width, plan.height)
+                val (picked, selection) = selectKindLines(flat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY)
                 sticky.onSelected(selection.winnerKind, selection.kindsPresent)
                 finish(picked)
             }
@@ -305,14 +330,22 @@ object Translator {
                 } else {
                     recognizeKinds(listOf(primary), image) { primaryFlat ->
                         val primaryTexts = primaryFlat.map { it.line.text }
-                        if (sticky.acceptsPrimary(primary, primaryTexts)) {
-                            val (primaryPicked, _) = selectKindLines(primaryFlat, targetLang, plan.width, plan.height)
+                        // 중국어 Sticky 상태에서 짧은 순수 한자만 잡히면 일본어 한자 자막일 수 있어 함께 확인합니다.
+                        val joined = primaryTexts.joinToString("")
+                        val hanCount = joined.count { it in '\u3400'..'\u9FFF' }
+                        val ambiguousHan = primary == LanguageCatalog.OcrKind.CHINESE &&
+                            hanCount in 1..6 &&
+                            joined.none { it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7AF' }
+                        if (!ambiguousHan && sticky.acceptsPrimary(primary, primaryTexts)) {
+                            val (primaryPicked, _) = selectKindLines(
+                                primaryFlat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY
+                            )
                             sticky.onStickyAccepted(primary)
                             finish(primaryPicked)
                         } else {
                             recognizeKinds(sticky.fallbackKinds(), image) { otherFlat ->
                                 val (picked, selection) = selectKindLines(
-                                    primaryFlat + otherFlat, targetLang, plan.width, plan.height
+                                    primaryFlat + otherFlat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY
                                 )
                                 sticky.onSelected(selection.winnerKind, selection.kindsPresent)
                                 finish(picked)

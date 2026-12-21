@@ -87,6 +87,7 @@ object MicrosoftEdgeTranslator {
                 if (status in 200..299) {
                     return EdgeTranslation.parseResponse(readBody(connection), texts.size)
                 }
+                runCatching { connection.errorStream?.close() }
                 if (!EdgeTranslation.shouldRetry(status)) return null
                 retry = true
             } catch (e: Exception) {

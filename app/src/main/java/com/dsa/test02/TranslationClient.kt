@@ -95,9 +95,12 @@ object TranslationClient {
     }
 
     /** v1.37: 원문을 용어집·보호 정책으로 마스킹합니다. */
-    private fun prepareForTranslation(text: String): TextProtectionPolicy.Prepared {
+    private fun prepareForTranslation(
+        text: String,
+        protectBareNumbers: Boolean = false
+    ): TextProtectionPolicy.Prepared {
         val glossary = if (GlossaryHolder.enabled) GlossaryHolder.glossary else null
-        return TextProtectionPolicy.prepare(text, glossary)
+        return TextProtectionPolicy.prepare(text, glossary, protectBareNumbers)
     }
 
     /** v1.37: 번역 결과의 플레이스홀더를 원래 값(또는 고정 용어집 번역어)으로 되돌립니다. */
@@ -207,7 +210,8 @@ object TranslationClient {
             val byMasked = LinkedHashMap<String, MutableList<PendingOriginal>>()
             val sourceByMasked = HashMap<String, String>()
             for (text in pending) {
-                val prepared = prepareForTranslation(text)
+                val protectNums = TranslationEngines.normalize(config.engine) == TranslationEngines.AI
+                val prepared = prepareForTranslation(text, protectBareNumbers = protectNums)
                 val source = LanguageCatalog.resolveSource(config.sourceLang, text)
                 if (!TextProtectionPolicy.hasTranslatableContent(prepared)) {
                     // 보호 토큰뿐이면 번역 요청 없이 바로 원복합니다(용어집은 적용됨).
@@ -279,6 +283,10 @@ object TranslationClient {
                     else -> remaining
                 }
             }
+            // 무료 온라인 엔진이 모두 실패하면(오프라인 등) 이미 받아 둔 로컬 ML Kit 모델로 폴백합니다.
+            if (remaining.isNotEmpty() && TranslationEngines.normalize(config.engine) == TranslationEngines.AUTO) {
+                remaining = localBatch(remaining, config, maskedDeliver, sourceResolver)
+            }
             for (masked in remaining) maskedDeliver(masked, null)
         }
     }
@@ -332,7 +340,21 @@ object TranslationClient {
                 bySource.getOrPut(source) { ArrayList() }.add(text)
             }
         }
+        // 원문 언어가 AUTO이고 한자만 있는 줄은 중·일 혼동을 막기 위해 Edge 서버 자동 감지에 맡깁니다.
+        val edgeGroups = LinkedHashMap<String, MutableList<String>>()
         for ((source, group) in bySource) {
+            if (LanguageCatalog.normalizeSource(config.sourceLang) == LanguageCatalog.AUTO && source == LanguageCatalog.ZH) {
+                for (item in group) {
+                    val hasOnlyHanCjk = item.any { it in '\u3400'..'\u9FFF' } &&
+                        item.none { it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7AF' }
+                    val edgeSource = if (hasOnlyHanCjk) LanguageCatalog.AUTO else source
+                    edgeGroups.getOrPut(edgeSource) { ArrayList() }.add(item)
+                }
+            } else {
+                edgeGroups.getOrPut(source) { ArrayList() }.addAll(group)
+            }
+        }
+        for ((source, group) in edgeGroups) {
             val translations = MicrosoftEdgeTranslator.translateBatch(group, source, config.targetLang)
             group.forEachIndexed { index, text ->
                 val translated = translations.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
@@ -395,15 +417,8 @@ object TranslationClient {
                 MlKitLocalTranslator.translate(text, source, config.targetLang, allowDownload = true)
 
             TranslationEngines.AUTO -> {
-                val local = MlKitLocalTranslator.translate(
-                    text, source, config.targetLang, allowDownload = false
-                )
-                if (local != null) {
-                    local
-                } else {
-                    MlKitLocalTranslator.requestBackgroundDownload(source, config.targetLang)
-                    onlineRequest(text, config, source)
-                }
+                onlineRequest(text, config, source)
+                    ?: MlKitLocalTranslator.translate(text, source, config.targetLang, allowDownload = false)
             }
 
             else -> onlineRequest(text, config, source)
@@ -414,8 +429,15 @@ object TranslationClient {
     private fun onlineRequest(text: String, config: TranslationConfig, source: String): String? {
         for (engine in TranslationEngines.onlineChain(config.engine)) {
             val translated = when (engine) {
-                TranslationEngines.EDGE ->
-                    MicrosoftEdgeTranslator.translate(text, source, config.targetLang)
+                TranslationEngines.EDGE -> {
+                    val edgeSource = if (
+                        LanguageCatalog.normalizeSource(config.sourceLang) == LanguageCatalog.AUTO &&
+                        source == LanguageCatalog.ZH &&
+                        text.any { it in '\u3400'..'\u9FFF' } &&
+                        text.none { it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7AF' }
+                    ) LanguageCatalog.AUTO else source
+                    MicrosoftEdgeTranslator.translate(text, edgeSource, config.targetLang)
+                }
 
                 TranslationEngines.AI ->
                     AiTranslator.translate(text, source, config.targetLang, config)
@@ -426,8 +448,15 @@ object TranslationClient {
                 TranslationEngines.CUSTOM ->
                     httpRequest(text, config, source, config.endpoint.trim())
 
-                TranslationEngines.GOOGLE ->
-                    googleRequest(text, source, config.targetLang)
+                TranslationEngines.GOOGLE -> {
+                    val googleSource = if (
+                        LanguageCatalog.normalizeSource(config.sourceLang) == LanguageCatalog.AUTO &&
+                        source == LanguageCatalog.ZH &&
+                        text.any { it in '\u3400'..'\u9FFF' } &&
+                        text.none { it in '\u3040'..'\u30FF' || it in '\uAC00'..'\uD7AF' }
+                    ) LanguageCatalog.AUTO else source
+                    googleRequest(text, googleSource, config.targetLang)
+                }
 
                 TranslationEngines.BAIDU ->
                     baiduRequest(

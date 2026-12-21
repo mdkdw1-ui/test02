@@ -185,7 +185,7 @@ object LanguageCatalog {
 
     fun myMemoryCode(code: String): String = when (val normalized = normalizeSource(code)) {
         AUTO -> "auto"
-        ZH -> "zh"
+        ZH -> "zh-CN"
         else -> normalized
     }
 

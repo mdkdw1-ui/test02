@@ -68,7 +68,7 @@ object TranslationEngines {
     }
 
     fun displayName(engine: String): String = when (normalize(engine)) {
-        AUTO -> "자동 (로컬 → Edge 무료 → MyMemory)"
+        AUTO -> "자동 (Edge 무료 → Google 무료 → MyMemory → 로컬)"
         EDGE -> "Microsoft Edge (무료·키 없음·중국 호환)"
         LOCAL -> "로컬 ML Kit (오프라인)"
         AI -> "AI 번역 (무료 키·OpenAI/Gemini)"
@@ -76,26 +76,26 @@ object TranslationEngines {
         BAIDU -> "바이두 번역 (APPID/키)"
         GOOGLE -> "Google 번역 (비공식)"
         CUSTOM -> "사용자 서버"
-        else -> "자동 (로컬 → Edge 무료 → MyMemory)"
+        else -> "자동 (Edge 무료 → Google 무료 → MyMemory → 로컬)"
     }
 
     /** 로컬 번역 모델을 먼저 시도하는 엔진인지. */
-    fun usesLocalFirst(engine: String): Boolean = normalize(engine) == AUTO
+    fun usesLocalFirst(engine: String): Boolean = false
 
     /**
      * 온라인 요청 순서. 앞 엔진이 실패하면 다음 엔진으로 넘어갑니다.
      * 빈 목록이면 온라인 요청을 하지 않습니다(로컬 전용).
      */
     fun onlineChain(engine: String): List<String> = when (normalize(engine)) {
-        AUTO -> listOf(EDGE, MYMEMORY)
-        EDGE -> listOf(EDGE, MYMEMORY)
+        AUTO -> listOf(EDGE, GOOGLE, MYMEMORY)
+        EDGE -> listOf(EDGE, GOOGLE, MYMEMORY)
         AI -> listOf(AI, EDGE, MYMEMORY)
         LOCAL -> emptyList()
         MYMEMORY -> listOf(MYMEMORY)
         GOOGLE -> listOf(GOOGLE)
         BAIDU -> listOf(BAIDU)
         CUSTOM -> listOf(CUSTOM)
-        else -> listOf(EDGE, MYMEMORY)
+        else -> listOf(EDGE, GOOGLE, MYMEMORY)
     }
 }
 

@@ -148,7 +148,7 @@ object AutoOcrPolicy {
     // ---------------------------------------------------- v1.38 라틴 OCR 노이즈 필터
 
     /** v1.38: 토큰 안에서 글자에 붙어 있으면 OCR이 잘못 읽은 흔적(예: `o EM|CH,`의 `|`). 밑줄은 따로 처리합니다. */
-    private const val BROKEN_INLINE_SYMBOLS = "|¦\\~^¬±¤§¨°"
+    private const val BROKEN_INLINE_SYMBOLS = "|¦\\~^¬±¤§¨"
 
     /** v1.38: 짧은 순수 라틴/기호 줄 기준. 이 글자 수 이하이고 단어다운 토큰이 없으면 노이즈. */
     const val LATIN_NOISE_MAX_CHARS = 12
@@ -171,7 +171,10 @@ object AutoOcrPolicy {
         "LG", "SK", "KT", "CJ", "SBS", "MBC", "KBS", "JTBC", "BTS", "NCT",
         "MP3", "MP4", "AVI", "MKV", "MOV", "PNG", "ZIP", "RAR", "EXE", "APK", "URL",
         "HD", "FHD", "UHD", "QHD", "SD", "DVD", "CD", "VR", "AR", "IT", "SNS", "SMS",
-        "MMS", "LCD", "NFC", "KTV", "BBQ"
+        "MMS", "LCD", "NFC", "KTV", "BBQ",
+        "NO", "GO", "HI", "ON", "UP", "IN", "AT", "TO", "OF", "IS", "IT", "BE",
+        "DO", "ME", "MY", "HE", "WE", "US", "SO", "OR", "BY", "IF", "AN", "AS",
+        "AM", "PM", "AI", "UI", "UX", "ID", "IP"
     )
 
     private val WHITESPACE = Regex("\\s+")
@@ -431,8 +434,18 @@ object AutoOcrPolicy {
         return expected.isEmpty()
     }
 
-    /** v1.39: ASCII 괄호 `()[]{}` 짝이 안 맞는지. */
-    fun hasUnbalancedAsciiBrackets(text: String): Boolean = !bracketsMatched(text, ASCII_BRACKET_PAIRS)
+    /** v1.39: ASCII 괄호 `()[]{}` 짝이 안 맞는지(전각/반각 혼용 괄호는 통일해 비교). */
+    fun hasUnbalancedAsciiBrackets(text: String): Boolean {
+        val normalized = text.map {
+            when (it) {
+                '（' -> '('; '）' -> ')'
+                '［' -> '['; '］' -> ']'
+                '｛' -> '{'; '｝' -> '}'
+                else -> it
+            }
+        }.joinToString("")
+        return !bracketsMatched(normalized, ASCII_BRACKET_PAIRS)
+    }
 
     /** v1.39: 전각 괄호·일본어 따옴표 짝이 안 맞는지. */
     fun hasUnbalancedCjkBrackets(text: String): Boolean = !bracketsMatched(text, CJK_BRACKET_PAIRS)

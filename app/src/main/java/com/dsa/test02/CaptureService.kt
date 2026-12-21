@@ -202,6 +202,10 @@ class CaptureService : Service() {
     @Volatile
     private var videoOcrBusy = false
 
+    /** 늦게 도착한 이전 OCR 콜백이 새 회차를 덮거나 상태를 풀지 못하게 하는 세대 번호. */
+    @Volatile
+    private var videoOcrSeq = 0L
+
     /** 프레임을 얻기 위해 우리 오버레이를 잠깐 숨긴 상태인지. */
     @Volatile
     private var videoFrameHidden = false
@@ -240,7 +244,7 @@ class CaptureService : Service() {
     }
 
     /** OCR 콜백이 끝내 오지 않을 때 동영상 주기가 '번역 중'으로 굳지 않게 푸는 감시. */
-    private val videoOcrTimeoutRunnable = Runnable { videoOcrBusy = false }
+    private val videoOcrTimeoutRunnable = Runnable { videoOcrSeq++; videoOcrBusy = false }
 
     // 같은 화면을 다시 번역할 때 OCR·번역을 건너뛰기 위한 지문/결과 캐시
     // v1.33: 캡처 스레드와 메인 스레드가 함께 읽고 써서 가시성을 보장합니다.
@@ -505,6 +509,7 @@ class CaptureService : Service() {
         if (!videoAuto) return
         videoAuto = false
         videoSession++
+        videoOcrSeq++
         videoGate.cancel()
         mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
         cancelVideoWaiter()
@@ -545,6 +550,7 @@ class CaptureService : Service() {
         if (!videoAuto) return
         videoGate.cancel()
         videoSession++
+        videoOcrSeq++
         cancelVideoWaiter()
         videoOcrBusy = false
         // 수동 캡처 뒤 돌아오면 첫 프레임은 화면 비교 없이 바로 OCR합니다.
@@ -583,26 +589,33 @@ class CaptureService : Service() {
                 videoOcrBusy = false
                 return@post
             }
-            hideOverlaysForVideoFrame()
+            hideOverlaysForVideoFrame(videoArea)
             val hiddenAtNanos = System.nanoTime()
-            val hadReader = imageReader != null
-            val reader = ensureDisplay()
-            if (reader == null) {
-                videoOcrBusy = false
-                restoreVideoOverlays()
-                return@post
-            }
-            val waiter = FrameWaiter(
-                reader,
-                freshReader = !hadReader,
-                hiddenAtNanos = hiddenAtNanos,
-                policy = VideoAutoPolicy.framePolicy()
-            ) { image ->
-                videoWaiter = null
-                handleVideoFrame(image, session, videoArea)
-            }
-            videoWaiter = waiter
-            waiter.start()
+            mainHandler.postDelayed({
+                if (!videoAuto || exiting || session != videoSession) {
+                    videoOcrBusy = false
+                    restoreVideoOverlays()
+                    return@postDelayed
+                }
+                val hadReader = imageReader != null
+                val reader = ensureDisplay()
+                if (reader == null) {
+                    videoOcrBusy = false
+                    restoreVideoOverlays()
+                    return@postDelayed
+                }
+                val waiter = FrameWaiter(
+                    reader,
+                    freshReader = !hadReader,
+                    hiddenAtNanos = hiddenAtNanos,
+                    policy = VideoAutoPolicy.framePolicy()
+                ) { image ->
+                    videoWaiter = null
+                    handleVideoFrame(image, session, videoArea)
+                }
+                videoWaiter = waiter
+                waiter.start()
+            }, VideoAutoPolicy.HIDE_SETTLE_MS)
         }
     }
 
@@ -613,17 +626,31 @@ class CaptureService : Service() {
      * v1.35: 번역 상자 창을 매 주기 지우고 다시 만들지 않고 `View.INVISIBLE` 로만 잠깐 가립니다
      * (창 생성·제거 비용과 깜빡임 시간을 줄입니다).
      */
-    private fun hideOverlaysForVideoFrame() {
+    private fun hideOverlaysForVideoFrame(areaMode: String = videoArea) {
         videoFrameHidden = true
-        floatButton?.visibility = View.INVISIBLE
+        // 버블이 캡처 영역(하단 자막/지정 영역) 밖에 있으면 숨기지 않아 깜빡임을 줄입니다.
+        if (shouldHideBubbleForVideo(areaMode)) {
+            floatButton?.visibility = View.INVISIBLE
+        }
         setBlockOverlaysVisible(false)
-        hideStatus()
         removeMenu()
         removeHistoryPanelView()
         hideMemoPanel()
         removeOverlayImmediate(resultView)
         resultView = null
         releaseScreenRefresh()
+    }
+
+    private fun shouldHideBubbleForVideo(areaMode: String): Boolean {
+        val btn = floatButton ?: return false
+        val params = bubbleParams ?: return true
+        val screen = physicalDisplaySize()
+        val crop = AutoRegionPolicy.cropRect(areaMode, screen.x, screen.y, customRegion) ?: return true
+        val bw = if (btn.width > 0) btn.width else dpInt(60f)
+        val bh = if (btn.height > 0) btn.height else dpInt(60f)
+        val bLeft = params.x
+        val bTop = params.y
+        return bLeft < crop.right && bLeft + bw > crop.left && bTop < crop.bottom && bTop + bh > crop.top
     }
 
     /**
@@ -641,6 +668,7 @@ class CaptureService : Service() {
     private fun restoreVideoOverlays() {
         if (exiting || !::windowManager.isInitialized) return
         val render = {
+            videoFrameHidden = false
             floatButton?.visibility = View.VISIBLE
             val blocks = lastVideoBlocks
             // v1.35: 프레임을 기다리는 사이 새 번역이 도착했는데 숨김 때문에 못 그렸거나,
@@ -649,9 +677,8 @@ class CaptureService : Service() {
                 (lastBlocks !== blocks || (blockWindows.isEmpty() && accessibilityOverlayView == null))
             ) {
                 showBlocks(blocks)
-            } else {
-                setBlockOverlaysVisible(true)
             }
+            setBlockOverlaysVisible(true)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) render() else mainHandler.post { render() }
     }
@@ -693,7 +720,6 @@ class CaptureService : Service() {
         val motion = videoFrameMotion.evaluate(motionSignature, regionWidth, regionHeight)
         if (!FrameMotionTracker.needsOcr(motion)) {
             runCatching { image.close() }
-            videoFrameHidden = false
             mainHandler.post { restoreVideoOverlays() }
             videoOcrBusy = false
             return
@@ -722,7 +748,6 @@ class CaptureService : Service() {
         if (!SubtitleChangeDetector.needsOcr(delta)) {
             // 자막 영역이 그대로 → 비트맵·OCR 생략. 이미 떠 있는 번역 상자는 그대로 둡니다.
             runCatching { image.close() }
-            videoFrameHidden = false
             mainHandler.post { restoreVideoOverlays() }
             videoOcrBusy = false
             return
@@ -738,7 +763,6 @@ class CaptureService : Service() {
         }
         runCatching { image.close() }
         // v1.34: 프레임을 얻은 즉시 번역 상자를 되돌려 깜빡임 간격을 최소화합니다.
-        videoFrameHidden = false
         mainHandler.post { restoreVideoOverlays() }
         if (!videoAuto || session != videoSession || bitmap == null) {
             runCatching { bitmap?.recycle() }
@@ -768,16 +792,32 @@ class CaptureService : Service() {
         val config = TranslationConfigStore.load(videoPrefs())
         ProjectionHolder.config = config
         // OCR 콜백이 오지 않아도 다음 주기가 막히지 않게 8초 감시를 겁니다.
+        val ocrSeq = ++videoOcrSeq
         mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
         mainHandler.postDelayed(videoOcrTimeoutRunnable, VideoAutoPolicy.OCR_TIMEOUT_MS)
-        // v1.35: 동영상 자막 전용 OCR — 한국어 제외, Sticky(직전 인식기 하나만 먼저) + 3종 프로브/폴백.
-        Translator.recognizeVideoLines(ocrBitmap, config.targetLang, videoSticky, area) { lines, _ ->
-            runCatching { ocrBitmap.recycle() }
-            mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
-            if (!videoAuto || session != videoSession) {
-                videoOcrBusy = false
+        val fullW = if (captureWidth > 0) captureWidth else frameWidth
+        val fullH = if (captureHeight > 0) captureHeight else frameHeight
+        // 사용자가 설정한 원문 언어를 존중합니다(AUTO일 때만 Sticky 3종 사용).
+        Translator.recognizeVideoLines(
+            ocrBitmap,
+            config.targetLang,
+            videoSticky,
+            area,
+            sourceLang = config.sourceLang,
+            fullFrameWidth = fullW,
+            fullFrameHeight = fullH,
+            cropOffsetX = offsetX,
+            cropOffsetY = offsetY
+        ) { rawLines, _ ->
+            if (!videoAuto || session != videoSession || ocrSeq != videoOcrSeq) {
+                runCatching { ocrBitmap.recycle() }
                 return@recognizeVideoLines
             }
+            val lines = runCatching {
+                AdaptiveOverlayAnalyzer.attachStyles(ocrBitmap, rawLines)
+            }.getOrDefault(rawLines)
+            runCatching { ocrBitmap.recycle() }
+            mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
             val shifted = if (offsetX == 0 && offsetY == 0) {
                 lines
             } else {
@@ -808,10 +848,10 @@ class CaptureService : Service() {
             when (videoTracker.onOcr(signature)) {
                 VideoSubtitleTracker.Decision.TRANSLATE -> {
                     val generation = videoGate.begin()
-                    val videoConfig = config.copy(sourceLang = LanguageCatalog.AUTO)
+                    // 사용자가 지정한 원문 언어 설정을 그대로 유지합니다.
                     Translator.translateBlocks(
                         shifted,
-                        videoConfig,
+                        config,
                         onUpdate = { blocks, _ ->
                             if (videoAuto && session == videoSession && videoGate.isCurrent(generation) &&
                                 blocks.isNotEmpty()
@@ -2041,6 +2081,26 @@ class CaptureService : Service() {
                 // 화면을 돌렸거나 밀도가 바뀌었습니다. 가상 디스플레이를 새 크기로 바꿉니다.
                 // 프레임 버퍼는 처음 만든 크기로 남으므로, 실제 이미지 크기가 화면
                 // 크기와 다르면 handleFrame에서 화면 크기로 다시 늘려 맞춥니다.
+                val newReader = runCatching {
+                    ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+                }.getOrNull()
+                if (newReader != null) {
+                    val swapped = runCatching {
+                        virtualDisplay?.resize(width, height, density)
+                        virtualDisplay?.setSurface(newReader.surface)
+                    }.isSuccess
+                    if (swapped) {
+                        runCatching { existing.setOnImageAvailableListener(null, null) }
+                        runCatching { existing.close() }
+                        imageReader = newReader
+                        captureWidth = width
+                        captureHeight = height
+                        captureDensity = density
+                        return newReader
+                    } else {
+                        runCatching { newReader.close() }
+                    }
+                }
                 val resized = runCatching {
                     virtualDisplay?.resize(width, height, density)
                 }.isSuccess
@@ -2054,7 +2114,7 @@ class CaptureService : Service() {
         }
 
         val projection = ProjectionHolder.projection ?: return null
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         return try {
             virtualDisplay = projection.createVirtualDisplay(
                 "screen-translate", width, height, density,
@@ -2134,9 +2194,12 @@ class CaptureService : Service() {
             if (!finished.compareAndSet(false, true)) return
             captureHandler.removeCallbacks(onTimeout)
             captureHandler.removeCallbacks(refreshRunnable)
-            runCatching { reader.setOnImageAvailableListener(null, null) }
+            if (activeFrameWaiter === this || videoWaiter === this) {
+                runCatching { reader.setOnImageAvailableListener(null, null) }
+            }
             releaseScreenRefresh()
             if (activeFrameWaiter === this) activeFrameWaiter = null
+            if (videoWaiter === this) videoWaiter = null
         }
 
         fun start() {
@@ -2221,10 +2284,12 @@ class CaptureService : Service() {
                 image?.close()
                 return
             }
+            val isCurrent = activeFrameWaiter === this || videoWaiter === this
             if (activeFrameWaiter === this) activeFrameWaiter = null
+            if (videoWaiter === this) videoWaiter = null
             captureHandler.removeCallbacks(onTimeout)
             captureHandler.removeCallbacks(refreshRunnable)
-            runCatching { reader.setOnImageAvailableListener(null, null) }
+            if (isCurrent) runCatching { reader.setOnImageAvailableListener(null, null) }
             releaseScreenRefresh()
             onFrame(image)
         }
@@ -2308,6 +2373,7 @@ class CaptureService : Service() {
                 val x = safeLeft + ((((gx * 2 + 1) * safeWidth) / (cols * 2))
                     .coerceIn(0, safeWidth - 1))
                 val index = rowOffset + x * pixelStride
+                if (index < 0 || index + 2 >= buffer.limit()) continue
                 val r = buffer.get(index).toInt() and 0xFF
                 val g = buffer.get(index + 1).toInt() and 0xFF
                 val b = buffer.get(index + 2).toInt() and 0xFF
@@ -2348,28 +2414,50 @@ class CaptureService : Service() {
      */
     private fun imageToBitmap(image: Image, topRow: Int = 0, rowCount: Int = image.height): Bitmap {
         val plane = image.planes[0]
+        val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val width = image.width
         val height = image.height
         val startRow = topRow.coerceIn(0, (height - 1).coerceAtLeast(0))
         val rows = rowCount.coerceIn(1, height - startRow)
-        val rowPadding = rowStride - pixelStride * width
-        val paddedWidth = width + rowPadding / pixelStride
-        val raw = Bitmap.createBitmap(paddedWidth, rows, Bitmap.Config.ARGB_8888)
-        // 버퍼 위치가 앞서 실패한 변환 때문에 밀려 있을 수 있어 되감고 복사합니다.
-        runCatching { plane.buffer.rewind() }
-        if (startRow > 0) {
-            val offset = startRow.toLong() * rowStride.toLong()
-            if (offset <= plane.buffer.limit().toLong()) {
-                runCatching { plane.buffer.position(offset.toInt()) }
+        val rowBytes = width * 4
+        val bitmap = Bitmap.createBitmap(width, rows, Bitmap.Config.ARGB_8888)
+        // 마지막 줄 뒤에 rowPadding이 없거나 pixelStride가 4가 아닌 기기에서도 Buffer 오류 없이 줄 단위로 복사합니다.
+        val limit = buffer.limit()
+        val copyRowBytes = width * pixelStride
+        if (pixelStride == 4 && startRow == 0 && rowStride == rowBytes && limit >= rows * rowBytes) {
+            buffer.rewind()
+            bitmap.copyPixelsFromBuffer(buffer)
+            return bitmap
+        }
+        val packed = java.nio.ByteBuffer.allocateDirect(rows * rowBytes)
+        val rowTemp = ByteArray(copyRowBytes)
+        val argbRow = ByteArray(rowBytes)
+        for (r in 0 until rows) {
+            val srcOffset = (startRow + r) * rowStride
+            if (srcOffset >= limit) break
+            val available = (limit - srcOffset).coerceAtMost(copyRowBytes)
+            buffer.position(srcOffset)
+            buffer.get(rowTemp, 0, available)
+            if (available < copyRowBytes) rowTemp.fill(0, available, copyRowBytes)
+            if (pixelStride == 4) {
+                packed.put(rowTemp, 0, rowBytes)
+            } else {
+                var di = 0
+                for (x in 0 until width) {
+                    val si = x * pixelStride
+                    argbRow[di++] = if (si < rowTemp.size) rowTemp[si] else 0
+                    argbRow[di++] = if (si + 1 < rowTemp.size) rowTemp[si + 1] else 0
+                    argbRow[di++] = if (si + 2 < rowTemp.size) rowTemp[si + 2] else 0
+                    argbRow[di++] = if (pixelStride > 3 && si + 3 < rowTemp.size) rowTemp[si + 3] else 0xFF.toByte()
+                }
+                packed.put(argbRow, 0, rowBytes)
             }
         }
-        raw.copyPixelsFromBuffer(plane.buffer)
-        if (rowPadding == 0) return raw
-        val cropped = Bitmap.createBitmap(raw, 0, 0, width, rows)
-        if (cropped !== raw) raw.recycle()
-        return cropped
+        packed.flip()
+        bitmap.copyPixelsFromBuffer(packed)
+        return bitmap
     }
 
     /**
@@ -3114,13 +3202,14 @@ class CaptureService : Service() {
         } else {
             hideAccessibilityOverlay()
             if (modeChanged || signature != blockOverlaySignature || blockWindows.isEmpty()) {
-                rebuildBlockWindows(items)
+                updateOrRebuildBlockWindows(items)
             }
             lastRenderMode = OverlayRenderMode.PER_BLOCK_WINDOW
         }
+        if (!videoFrameHidden) setBlockOverlaysVisible(true)
         blockOverlaySignature = signature
         lastBlocks = blocks
-        hideStatus()
+        if (!videoAuto) hideStatus()
         updateBubbleState()
     }
 
@@ -4215,7 +4304,7 @@ class CaptureService : Service() {
      */
     private class BlockCardView(
         context: Context,
-        private val onTap: (original: Boolean) -> Unit
+        private val onTap: (block: TranslatedBlock, original: Boolean) -> Unit
     ) : View(context) {
         var item: BlockItem? = null
         var tapEnabled: Boolean = false
@@ -4308,7 +4397,7 @@ class CaptureService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!dragging && !BlockTapSpec.moved(downX, downY, event.rawX, event.rawY)) {
-                        onTap(BlockTapSpec.isLongPress(downAt, SystemClock.uptimeMillis()))
+                        item?.let { onTap(it.block, BlockTapSpec.isLongPress(downAt, SystemClock.uptimeMillis())) }
                     }
                     return true
                 }
@@ -4490,26 +4579,64 @@ class CaptureService : Service() {
     private fun blockSignature(items: List<BlockItem>, styleMode: String, appearanceSignature: String = ""): Long {
         var hash = (styleMode + "|" + appearanceSignature).hashCode().toLong()
         for (item in items) {
-            hash = hash * 31 + item.windowLeft
-            hash = hash * 31 + item.windowTop
-            hash = hash * 31 + item.windowWidth
-            hash = hash * 31 + item.windowHeight
+            // 미세한 1~3px OCR 흔들림으로 창을 매번 파괴/재생성하지 않도록 4px 단위로 양자화합니다.
+            hash = hash * 31 + (item.windowLeft + 2) / 4
+            hash = hash * 31 + (item.windowTop + 2) / 4
+            hash = hash * 31 + (item.windowWidth + 2) / 4
+            hash = hash * 31 + (item.windowHeight + 2) / 4
             hash = hash * 31 + item.block.translated.hashCode()
             hash = hash * 31 + item.block.original.hashCode()
             hash = hash * 31 + item.backgroundColor
             hash = hash * 31 + item.cardTopColor
             hash = hash * 31 + item.cardBottomColor
             hash = hash * 31 + (item.originalLayout?.height ?: 0)
-            hash = hash * 31 + item.block.style.hashCode()
         }
         return hash
+    }
+
+    /** 블록 개수가 같으면 창을 제거하지 않고 위치·크기·내용만 제자리 갱신해 깜빡임을 막습니다. */
+    private fun updateOrRebuildBlockWindows(items: List<BlockItem>) {
+        if (blockWindows.size != items.size || items.isEmpty()) {
+            rebuildBlockWindows(items)
+            return
+        }
+        for (index in items.indices) {
+            val item = items[index]
+            val existing = blockWindows[index]
+            val params = existing.params
+            val moved = params.x != item.windowLeft || params.y != item.windowTop ||
+                params.width != item.windowWidth || params.height != item.windowHeight
+            existing.view.item = item
+            existing.view.tapEnabled = cardTapEnabled
+            existing.view.invalidate()
+            if (moved) {
+                params.x = item.windowLeft
+                params.y = item.windowTop
+                params.width = item.windowWidth
+                params.height = item.windowHeight
+                val updated = runCatching { windowManager.updateViewLayout(existing.view, params) }.isSuccess
+                if (!updated) {
+                    rebuildBlockWindows(items)
+                    return
+                }
+                blockWindows[index] = BlockWindow(
+                    existing.view,
+                    params,
+                    MotionRect(
+                        item.windowLeft, item.windowTop,
+                        item.windowLeft + item.windowWidth,
+                        item.windowTop + item.windowHeight
+                    )
+                )
+            }
+        }
     }
 
     private fun rebuildBlockWindows(items: List<BlockItem>) {
         clearBlockWindows()
         for (item in items) {
-            val view = BlockCardView(this) { original ->
-                copyBlock(item.block, original = original, total = lastBlocks.size)
+            val view = BlockCardView(this) { block, original ->
+                copyBlock(block, original = original, total = lastBlocks.size)
             }
             view.item = item
             view.tapEnabled = cardTapEnabled
