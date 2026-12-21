@@ -35,8 +35,35 @@ object VideoAutoPolicy {
     /** 오버레이를 숨긴 뒤 SurfaceFlinger가 숨겨진 프레임을 합성할 최소 대기 시간(ms). */
     const val HIDE_SETTLE_MS = 50L
 
-    /** 번역 상자가 이미 떠 있을 때의 확인 주기(ms). 깜빡임을 크게 줄입니다. */
+    /** 번역 상자가 이미 떠 있을 때의 확인 주기(ms). 깜빡임을 크게 줄입니다. (숨김 폴백 모드) */
     const val SHOWN_INTERVAL_MS = 850L
+
+    /**
+     * v1.40: 오버레이를 캡처에서 제외(SKIP_SCREENSHOT)할 수 있는 기기에서의 확인 주기(ms).
+     * 상자를 한 번도 숨기지 않으므로 깜박임이 없고, 자막 반응만 0.3초로 빠르게 유지합니다.
+     */
+    const val EXCLUDE_INTERVAL_MS = 300L
+
+    /** v1.40: 캡처 제외 확인용 탐침 창 조각의 한 변(px). 창은 가로 `EXCLUDE_PROBE_SIZE_PX*2` × 세로 `EXCLUDE_PROBE_SIZE_PX`. */
+    const val EXCLUDE_PROBE_SIZE_PX = 12
+
+    /** v1.40: 탐침 창을 붙인 뒤 캡처 제외 트랜잭션·서피스가 반영될 때까지 기다리는 시간(ms). */
+    const val EXCLUDE_PROBE_START_MS = 220L
+
+    /** v1.40: 탐침 프레임을 확인하는 간격(ms). */
+    const val EXCLUDE_PROBE_POLL_MS = 24L
+
+    /** v1.40: 탐침 프레임 확인 최대 횟수(약 0.8초). */
+    const val EXCLUDE_PROBE_POLLS = 32
+
+    /** v1.40: 탐침 판정 뒤 첫 동영상 주기까지의 지연(ms). */
+    const val EXCLUDE_PROBE_NEXT_MS = 40L
+
+    /** v1.40: 캡처 제외 모드에서 프레임 크기가 화면과 다를 때(회전 직후) 다시 꺼내기 전 지연(ms). */
+    const val EXCLUDE_RETRY_MS = 32L
+
+    /** v1.40: 캡처 제외 모드에서 크기가 다른 옛 프레임을 버리고 다시 꺼내는 최대 횟수. */
+    const val EXCLUDE_MAX_RETRIES = 2
 
     /** 하단 자막 영역의 높이 비율(화면 아래쪽 42%). */
     const val SUBTITLE_BOTTOM_RATIO = 0.42f

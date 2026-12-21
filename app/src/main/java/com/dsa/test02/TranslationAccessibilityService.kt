@@ -77,6 +77,8 @@ class TranslationAccessibilityService : AccessibilityService() {
         return try {
             wm.addView(view, params)
             overlayView = view
+            // v1.40: 접근성 오버레이 창도 화면 캡처(MediaProjection)에서 빠지도록 SurfaceControl 에 겁니다.
+            CaptureExclusion.applyWhenReady(view)
             true
         } catch (_: RuntimeException) {
             overlayView = null

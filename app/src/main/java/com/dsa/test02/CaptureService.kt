@@ -239,16 +239,30 @@ class CaptureService : Service() {
     @Volatile
     private var videoPendingEmptyCheck = false
 
+    /**
+     * v1.40: 우리 오버레이 창들을 화면 캡처에서 제외(SKIP_SCREENSHOT)할 수 있는지 확인한 결과.
+     * null = 아직 탐침 전, true = 캡처 제외가 실제로 동작(숨기지 않고 캡처), false = 숨김 폴백.
+     */
+    @Volatile
+    private var videoExclusionAvailable: Boolean? = null
+
+    /** v1.40: 캡처 제외 확인용 탐침 창(확인 끝나면 바로 뗍니다). */
+    private var exclusionProbeView: View? = null
+
+    /** v1.40: 탐침이 진행 중인지(중복 시작 방지). */
+    @Volatile
+    private var exclusionProbeBusy = false
+
     private val videoTickRunnable = object : Runnable {
         override fun run() {
             if (!videoAuto) return
             videoTick()
             if (videoAuto) {
-                val delay = if (lastVideoBlocks.isNotEmpty() && !videoPendingEmptyCheck) {
-                    VideoAutoPolicy.SHOWN_INTERVAL_MS
-                } else {
-                    VideoAutoPolicy.INTERVAL_MS
-                }
+                val delay = CaptureExclusionPolicy.tickDelayMs(
+                    excludedMode = videoExclusionAvailable == true,
+                    blocksVisible = lastVideoBlocks.isNotEmpty(),
+                    pendingEmptyCheck = videoPendingEmptyCheck
+                )
                 mainHandler.postDelayed(this, delay)
             }
         }
@@ -524,6 +538,7 @@ class CaptureService : Service() {
         videoGate.cancel()
         mainHandler.removeCallbacks(videoOcrTimeoutRunnable)
         cancelVideoWaiter()
+        cancelExclusionProbe()
         videoTracker.reset()
         videoSticky.reset()
         videoDelta.reset()
@@ -563,6 +578,7 @@ class CaptureService : Service() {
         videoSession++
         videoOcrSeq++
         cancelVideoWaiter()
+        cancelExclusionProbe()
         videoOcrBusy = false
         // 수동 캡처 뒤 돌아오면 첫 프레임은 화면 비교 없이 바로 OCR합니다.
         videoDelta.reset()
@@ -594,6 +610,17 @@ class CaptureService : Service() {
             videoDelta.reset()
             videoSticky.reset()
             videoFrameMotion.reset()
+        }
+        // v1.40: 첫 회차에는 우리 창이 캡처에서 빠지는지 탐침 창으로 한 번 확인합니다.
+        val exclusion = videoExclusionAvailable
+        if (exclusion == null) {
+            startExclusionProbe(session)
+            return
+        }
+        // v1.40: 캡처 제외가 동작하면 오버레이를 한 번도 숨기지 않고 최신 프레임을 그대로 꺼냅니다(깜박임 0).
+        if (exclusion) {
+            videoTickExcluded(session)
+            return
         }
         // 가리기 전에 큐의 옛 프레임을 먼저 비워, 숨김 대기(HIDE_SETTLE_MS) 중 도착한
         // 깨끗한 프레임을 버리지 않고 바로 꺼내 깜빡임 시간을 대폭 줄입니다.
@@ -638,6 +665,259 @@ class CaptureService : Service() {
                 }, VideoAutoPolicy.HIDE_SETTLE_MS)
             }
         }
+    }
+
+    /**
+     * v1.40: 오버레이를 숨기지 않고(캡처 제외 상태) 최신 프레임을 바로 꺼내 처리하는 주기.
+     *
+     * 가린 프레임을 기다리거나 상자를 되돌릴 필요가 없어 번역 상자가 깜박이지 않습니다.
+     * 프레임이 새로 없으면(일시정지·정지 화면) 화면이 그대로라는 뜻이므로 이번 주기만 건너뜁니다.
+     */
+    private fun videoTickExcluded(session: Long) {
+        mainHandler.post {
+            if (!videoAuto || exiting || session != videoSession) {
+                videoOcrBusy = false
+                return@post
+            }
+            val reader = ensureDisplay()
+            if (reader == null) {
+                videoOcrBusy = false
+                return@post
+            }
+            captureHandler.post {
+                if (!videoAuto || exiting || session != videoSession) {
+                    videoOcrBusy = false
+                    return@post
+                }
+                grabExcludedFrame(reader, session, VideoAutoPolicy.EXCLUDE_MAX_RETRIES)
+            }
+        }
+    }
+
+    /** v1.40: 캡처 제외 모드에서 최신 프레임 한 장을 꺼냅니다(숨김·대기 없음). */
+    private fun grabExcludedFrame(reader: ImageReader, session: Long, retriesLeft: Int) {
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+        val mismatch = image != null && captureWidth > 0 && captureHeight > 0 &&
+            FrameSizePolicy.mismatch(image.width, image.height, captureWidth, captureHeight)
+        when (CaptureExclusionPolicy.grabAction(image != null, mismatch, retriesLeft)) {
+            CaptureExclusionPolicy.GrabAction.SKIP -> {
+                // 큐가 비었음 = 직전에 꺼낸 뒤로 화면이 그대로. 오버레이는 그대로 두고 다음 주기에 다시 봅니다.
+                releaseScreenRefresh()
+                videoOcrBusy = false
+            }
+            CaptureExclusionPolicy.GrabAction.RETRY_LATER -> {
+                // 회전 직후 화면 크기와 다른 옛 프레임 → 버리고 강제 리프레시 뒤 다시 꺼냅니다.
+                runCatching { image?.close() }
+                requestScreenRefresh()
+                captureHandler.postDelayed({
+                    if (!videoAuto || exiting || session != videoSession) {
+                        videoOcrBusy = false
+                        return@postDelayed
+                    }
+                    grabExcludedFrame(reader, session, retriesLeft - 1)
+                }, VideoAutoPolicy.EXCLUDE_RETRY_MS)
+            }
+            CaptureExclusionPolicy.GrabAction.USE -> {
+                releaseScreenRefresh()
+                handleVideoFrame(image, session, videoArea, overlaysHidden = false)
+            }
+        }
+    }
+
+    /**
+     * v1.40: 우리 오버레이 창이 정말 화면 캡처에서 빠지는지 실제 프레임으로 확인합니다.
+     *
+     * 왼쪽 절반 자홍·오른쪽 절반 청록인 작은 탐침 창을 잠깐 띄워 [CaptureExclusion] 으로 캡처 제외를 걸고,
+     * 잠시 뒤 강제 리프레시로 얻은 새 프레임에서 두 색이 모두 사라졌으면 제외가 동작하는 것으로 봅니다.
+     * 두 색이 그대로 찍히거나(제외 미지원 기기) 판정할 수 없으면 기존 “잠깐 숨기기” 방식으로 폴백합니다.
+     */
+    private fun startExclusionProbe(session: Long) {
+        if (exclusionProbeBusy) {
+            videoOcrBusy = false
+            return
+        }
+        exclusionProbeBusy = true
+        val screen = physicalDisplaySize()
+        val size = VideoAutoPolicy.EXCLUDE_PROBE_SIZE_PX
+        val probe = ExclusionProbeView(this)
+        // 주의: FLAG_NOT_TOUCHABLE 을 붙이면 Android 12+ DisplayPolicy 가 창 alpha 를 0.8로 깎아
+        // 탐침 색이 배경과 섞입니다(블록 창과 같은 이유). FLAG_NOT_TOUCH_MODAL 로 두어 alpha 1.0 을 유지합니다.
+        val params = overlayParams(
+            size * 2,
+            size,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (screen.x - size * 2 - dpInt(10f)).coerceAtLeast(0)
+            y = (screen.y / 2).coerceIn(0, (screen.y - size).coerceAtLeast(0))
+            alpha = 1.0f
+        }
+        val added = runCatching { windowManager.addView(probe, params) }.isSuccess
+        if (!added) {
+            finishExclusionProbe(false, session)
+            return
+        }
+        exclusionProbeView = probe
+        CaptureExclusion.applyWhenReady(probe)
+        mainHandler.postDelayed({
+            if (exclusionProbeView !== probe) return@postDelayed
+            if (!videoAuto || exiting || session != videoSession) {
+                cancelExclusionProbe(probe)
+                videoOcrBusy = false
+                return@postDelayed
+            }
+            // 창의 실제 화면 좌표(인셋만큼 밀릴 수 있음)를 읽어 그 자리에서 탐침 색을 확인합니다.
+            val loc = IntArray(2)
+            probe.getLocationOnScreen(loc)
+            if (!probe.isAttachedToWindow || loc[0] < 0 || loc[1] < 0 ||
+                loc[0] + size * 2 > screen.x || loc[1] + size > screen.y
+            ) {
+                // 탐침 창이 화면 밖이거나 붙지 않았으면 픽셀 확인을 믿을 수 없어 폴백합니다.
+                finishExclusionProbe(false, session)
+                return@postDelayed
+            }
+            val probeLeft = loc[0]
+            val probeTop = loc[1]
+            val reader = ensureDisplay()
+            if (reader == null) {
+                finishExclusionProbe(false, session)
+                return@postDelayed
+            }
+            captureHandler.post {
+                if (exclusionProbeView !== probe) {
+                    videoOcrBusy = false
+                    return@post
+                }
+                if (!videoAuto || exiting || session != videoSession) {
+                    mainHandler.post { cancelExclusionProbe(probe) }
+                    videoOcrBusy = false
+                    return@post
+                }
+                // apply 전에 만들어진 프레임(탐침이 찍힌 것)을 버리고 새 프레임을 받습니다.
+                drainReader()
+                mainHandler.post { requestScreenRefresh() }
+                captureHandler.postDelayed({
+                    pollExclusionProbe(
+                        probe, reader, session, probeLeft, probeTop, size, VideoAutoPolicy.EXCLUDE_PROBE_POLLS
+                    )
+                }, VideoAutoPolicy.EXCLUDE_PROBE_POLL_MS)
+            }
+        }, VideoAutoPolicy.EXCLUDE_PROBE_START_MS)
+    }
+
+    /** v1.40: 탐침 프레임을 폴링해서 두 색이 사라졌는지 판정합니다. */
+    private fun pollExclusionProbe(
+        probe: View,
+        reader: ImageReader,
+        session: Long,
+        left: Int,
+        top: Int,
+        size: Int,
+        attemptsLeft: Int
+    ) {
+        if (exclusionProbeView !== probe) {
+            videoOcrBusy = false
+            return
+        }
+        if (!videoAuto || exiting || session != videoSession) {
+            mainHandler.post { cancelExclusionProbe(probe) }
+            videoOcrBusy = false
+            return
+        }
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+        if (image == null) {
+            if (attemptsLeft <= 0) {
+                finishExclusionProbe(false, session)
+                return
+            }
+            captureHandler.postDelayed({
+                pollExclusionProbe(probe, reader, session, left, top, size, attemptsLeft - 1)
+            }, VideoAutoPolicy.EXCLUDE_PROBE_POLL_MS)
+            return
+        }
+        val verdict = runCatching { readExclusionProbeVerdict(image, left, top, size) }
+            .getOrDefault(CaptureExclusionPolicy.ProbeVerdict.UNKNOWN)
+        runCatching { image.close() }
+        finishExclusionProbe(verdict == CaptureExclusionPolicy.ProbeVerdict.EXCLUDED, session)
+    }
+
+    /** v1.40: 프레임 버퍼에서 탐침 창 자리의 두 색(자홍·청록) 표본을 읽어 판정합니다. */
+    private fun readExclusionProbeVerdict(image: Image, left: Int, top: Int, size: Int): CaptureExclusionPolicy.ProbeVerdict {
+        val plane = image.planes.firstOrNull() ?: return CaptureExclusionPolicy.ProbeVerdict.UNKNOWN
+        val buffer = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val frameW = image.width
+        val frameH = image.height
+        if (frameW <= 0 || frameH <= 0 || rowStride <= 0 || pixelStride < 3) {
+            return CaptureExclusionPolicy.ProbeVerdict.UNKNOWN
+        }
+        val baseW = if (captureWidth > 0) captureWidth else frameW
+        val baseH = if (captureHeight > 0) captureHeight else frameH
+        val limit = buffer.limit()
+        var hitsA = 0
+        var hitsB = 0
+        var totalA = 0
+        var totalB = 0
+        for (sample in CaptureExclusionPolicy.probeSamples(left, top, size, size)) {
+            val x = ((left + sample.x).toLong() * frameW / baseW).toInt()
+            val y = ((top + sample.y).toLong() * frameH / baseH).toInt()
+            if (x !in 0 until frameW || y !in 0 until frameH) continue
+            val index = y.toLong() * rowStride + x.toLong() * pixelStride
+            if (index < 0 || index + 2 >= limit) continue
+            val i = index.toInt()
+            val r = buffer.get(i).toInt() and 0xFF
+            val g = buffer.get(i + 1).toInt() and 0xFF
+            val b = buffer.get(i + 2).toInt() and 0xFF
+            val target = if (sample.colorA) {
+                CaptureExclusionPolicy.PROBE_COLOR_A
+            } else {
+                CaptureExclusionPolicy.PROBE_COLOR_B
+            }
+            val hit = CaptureExclusionPolicy.isNearColor(r, g, b, target)
+            if (sample.colorA) {
+                totalA++
+                if (hit) hitsA++
+            } else {
+                totalB++
+                if (hit) hitsB++
+            }
+        }
+        return CaptureExclusionPolicy.probeVerdict(hitsA, hitsB, min(totalA, totalB))
+    }
+
+    /** v1.40: 탐침 판정을 저장하고 탐침 창을 뗍니다(어느 스레드에서 불러도 됩니다). */
+    private fun finishExclusionProbe(excluded: Boolean, session: Long) {
+        // 다음 주기가 곧바로 다시 탐침을 시작하지 않도록 결과를 먼저 확정합니다.
+        videoExclusionAvailable = excluded
+        exclusionProbeBusy = false
+        videoOcrBusy = false
+        mainHandler.post {
+            releaseExclusionProbeView()
+            releaseScreenRefresh()
+            if (!videoAuto || exiting || session != videoSession) return@post
+            // 다음 동영상 주기를 바로 시작합니다.
+            mainHandler.removeCallbacks(videoTickRunnable)
+            mainHandler.postDelayed(videoTickRunnable, VideoAutoPolicy.EXCLUDE_PROBE_NEXT_MS)
+        }
+    }
+
+    /**
+     * v1.40: 진행 중이던 탐침을 취소하고 탐침 창을 뗍니다(동영상 모드 끄기·수동 캡처 시작 때).
+     * [expected] 를 주면 그 탐침이 아직 현재 탐침일 때만 취소합니다(늦게 깨어난 옛 탐침의 콜백이
+     * 새 탐침을 지우지 않게).
+     */
+    private fun cancelExclusionProbe(expected: View? = null) {
+        if (expected != null && exclusionProbeView !== expected) return
+        exclusionProbeBusy = false
+        releaseExclusionProbeView()
+        releaseScreenRefresh()
+    }
+
+    private fun releaseExclusionProbeView() {
+        val probe = exclusionProbeView ?: return
+        exclusionProbeView = null
+        removeOverlayImmediate(probe)
     }
 
     /**
@@ -712,13 +992,13 @@ class CaptureService : Service() {
      *    안 바뀌었으면 비트맵 생성·OCR을 통째로 건너뜁니다.
      * 3. 바뀌었을 때만 자막 영역 높이만큼 비트맵을 만들고(전체 화면 복사 안 함) Sticky OCR → 번역으로 갑니다.
      */
-    private fun handleVideoFrame(image: Image?, session: Long, area: String) {
+    private fun handleVideoFrame(image: Image?, session: Long, area: String, overlaysHidden: Boolean = true) {
         if (image == null) {
             // 프레임 획득 실패 시 다음 회차에 큐를 비우고 빠른 주기(INTERVAL_MS)로 재시도합니다.
             videoPendingEmptyCheck = true
             drainReader()
             videoOcrBusy = false
-            restoreVideoOverlays()
+            if (overlaysHidden) restoreVideoOverlays()
             return
         }
         val frameWidth = image.width
@@ -744,7 +1024,7 @@ class CaptureService : Service() {
         val motion = videoFrameMotion.evaluate(motionSignature, regionWidth, regionHeight)
         if (!FrameMotionTracker.needsOcr(motion)) {
             runCatching { image.close() }
-            mainHandler.post { restoreVideoOverlays() }
+            if (overlaysHidden) mainHandler.post { restoreVideoOverlays() }
             videoOcrBusy = false
             return
         }
@@ -772,7 +1052,7 @@ class CaptureService : Service() {
         if (!SubtitleChangeDetector.needsOcr(delta)) {
             // 자막 영역이 그대로 → 비트맵·OCR 생략. 이미 떠 있는 번역 상자는 그대로 둡니다.
             runCatching { image.close() }
-            mainHandler.post { restoreVideoOverlays() }
+            if (overlaysHidden) mainHandler.post { restoreVideoOverlays() }
             videoOcrBusy = false
             return
         }
@@ -787,7 +1067,8 @@ class CaptureService : Service() {
         }
         runCatching { image.close() }
         // v1.34: 프레임을 얻은 즉시 번역 상자를 되돌려 깜빡임 간격을 최소화합니다.
-        mainHandler.post { restoreVideoOverlays() }
+        // v1.40: 캡처 제외 모드(overlaysHidden=false)에서는 처음부터 숨긴 적이 없으므로 되돌릴 것도 없습니다.
+        if (overlaysHidden) mainHandler.post { restoreVideoOverlays() }
         if (!videoAuto || session != videoSession || bitmap == null) {
             runCatching { bitmap?.recycle() }
             videoOcrBusy = false
@@ -1211,6 +1492,8 @@ class CaptureService : Service() {
             windowManager.addView(bubble, params)
             floatButton = bubble
             bubbleParams = params
+            // v1.40: 버블도 화면 캡처에서 빼서 동영상 프레임에 찍히지 않게 합니다(숨김 깜박임 제거).
+            applyVideoCaptureExclusion(bubble)
         } catch (e: RuntimeException) {
             floatButton = null
             bubbleParams = null
@@ -1431,6 +1714,7 @@ class CaptureService : Service() {
         try {
             windowManager.addView(scroll, params)
             menuView = scroll
+            CaptureExclusion.applyWhenReady(scroll)
             floatButton?.menuOpen = true
             updateBubbleState()
             // 실제 높이를 잰 뒤 화면 안으로 제한하고 버블 옆으로 자리를 잡습니다.
@@ -1825,6 +2109,7 @@ class CaptureService : Service() {
         try {
             windowManager.addView(holder, params)
             statusView = holder
+            CaptureExclusion.applyWhenReady(holder)
             if (autoHideMs > 0L) {
                 mainHandler.postDelayed({
                     if (statusView === holder) {
@@ -2029,6 +2314,7 @@ class CaptureService : Service() {
         val params = overlayParams(size.x, size.y, fullScreen = true)
         try {
             windowManager.addView(view, params)
+            CaptureExclusion.applyWhenReady(view)
         } catch (_: RuntimeException) {
             regionView = null
         }
@@ -3261,6 +3547,8 @@ class CaptureService : Service() {
         view.setItems(items)
         if (!service.showOverlay(view, width, height)) return false
         accessibilityOverlayView = view
+        // v1.40: 접근성 전체 화면 창도 캡처에서 빠지도록 겁니다(숨기지 않고 캡처 → 깜박임 없음).
+        applyVideoCaptureExclusion(view)
         return true
     }
 
@@ -3543,6 +3831,7 @@ class CaptureService : Service() {
         try {
             windowManager.addView(scroll, params)
             historyPanel = scroll
+            CaptureExclusion.applyWhenReady(scroll)
             if (historySearchOpen) {
                 val field = searchField
                 scroll.post {
@@ -3721,6 +4010,7 @@ class CaptureService : Service() {
         try {
             windowManager.addView(scroll, params)
             memoPanel = scroll
+            CaptureExclusion.applyWhenReady(scroll)
         } catch (_: RuntimeException) {
             memoPanel = null
         }
@@ -4509,6 +4799,25 @@ class CaptureService : Service() {
     }
 
     /**
+     * v1.40: 캡처 제외(SKIP_SCREENSHOT)가 실제로 동작하는지 알아보는 탐침 창 뷰.
+     * 왼쪽 절반은 자홍([CaptureExclusionPolicy.PROBE_COLOR_A]), 오른쪽 절반은 청록([PROBE_COLOR_B])으로 칠합니다.
+     * 캡처한 프레임에서 이 두 색이 사라졌으면 우리 창이 캡처에서 빠진 것입니다.
+     */
+    private class ExclusionProbeView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val half = width / 2
+            if (half <= 0 || height <= 0) return
+            paint.color = 0xFFFF00FE.toInt()
+            canvas.drawRect(0f, 0f, half.toFloat(), height.toFloat(), paint)
+            paint.color = 0xFF00FEFF.toInt()
+            canvas.drawRect(half.toFloat(), 0f, width.toFloat(), height.toFloat(), paint)
+        }
+    }
+
+    /**
      * v1.30: 접근성 전체 화면 창(`TYPE_ACCESSIBILITY_OVERLAY`)에 모든 번역 상자를 한 번에 그리는 뷰.
      *
      * v1.28의 전체 화면 한 창 그리기와 같은 좌표 방식(창의 화면상 원점을 빼서 원문 OCR 좌표와 1:1)을
@@ -4676,13 +4985,24 @@ class CaptureService : Service() {
         return hash
     }
 
-    /** 블록 개수가 같으면 창을 제거하지 않고 위치·크기·내용만 제자리 갱신해 깜빡임을 막습니다. */
+    /**
+     * v1.29 → v1.40: 블록 수·위치·크기·내용이 바뀌어도 창을 한꺼번에 지우지 않습니다.
+     * 앞쪽 창은 제자리에서 갱신하고, 모자란 만큼만 새 창을 추가하고, 남는 창만 떼어
+     * 자막이 교체되는 순간의 1프레임 빈틈(깜박임)을 없앱니다.
+     */
     private fun updateOrRebuildBlockWindows(items: List<BlockItem>) {
-        if (blockWindows.size != items.size || items.isEmpty()) {
-            rebuildBlockWindows(items)
+        if (items.isEmpty()) {
+            clearBlockWindows()
             return
         }
-        for (index in items.indices) {
+        val plan = CaptureExclusionPolicy.planWindowReuse(blockWindows.size, items.size)
+        if (plan.removeCount > 0) {
+            for (i in blockWindows.size - 1 downTo plan.updateCount) {
+                removeOverlayImmediate(blockWindows[i].view)
+                blockWindows.removeAt(i)
+            }
+        }
+        for (index in 0 until plan.updateCount) {
             val item = items[index]
             val existing = blockWindows[index]
             val params = existing.params
@@ -4712,32 +5032,58 @@ class CaptureService : Service() {
                 )
             }
         }
+        if (plan.addCount > 0) {
+            for (index in plan.updateCount until items.size) {
+                addBlockWindow(items[index])
+            }
+        }
+    }
+
+    /**
+     * v1.40: 동영상 프레임에 찍히면 안 되는 창(번역 상자·접근성 창·버블)에 캡처 제외를 겁니다.
+     * 끝내 적용하지 못하면(미지원 ROM 등) 숨김 폴백으로 안전하게 돌아갑니다.
+     */
+    private fun applyVideoCaptureExclusion(view: View) {
+        CaptureExclusion.applyWhenReady(view) {
+            if (videoAuto && videoExclusionAvailable == true) {
+                videoExclusionAvailable = false
+            }
+        }
+    }
+
+    /** v1.40: 번역 상자 창 하나를 붙이고 캡처 제외를 겁니다. */
+    private fun addBlockWindow(item: BlockItem): Boolean {
+        val view = BlockCardView(this) { block, original ->
+            copyBlock(block, original = original, total = lastBlocks.size)
+        }
+        view.item = item
+        view.tapEnabled = cardTapEnabled
+        val params = blockWindowParams(
+            item.windowLeft, item.windowTop, item.windowWidth, item.windowHeight
+        )
+        val added = runCatching { windowManager.addView(view, params) }.isSuccess
+        if (added) {
+            if (videoFrameHidden) view.visibility = View.INVISIBLE
+            blockWindows.add(
+                BlockWindow(
+                    view, params,
+                    MotionRect(
+                        item.windowLeft, item.windowTop,
+                        item.windowLeft + item.windowWidth,
+                        item.windowTop + item.windowHeight
+                    )
+                )
+            )
+            // v1.40: 이 창도 화면 캡처에서 빠지도록 SurfaceControl 캡처 제외를 겁니다.
+            applyVideoCaptureExclusion(view)
+        }
+        return added
     }
 
     private fun rebuildBlockWindows(items: List<BlockItem>) {
         clearBlockWindows()
         for (item in items) {
-            val view = BlockCardView(this) { block, original ->
-                copyBlock(block, original = original, total = lastBlocks.size)
-            }
-            view.item = item
-            view.tapEnabled = cardTapEnabled
-            val params = blockWindowParams(
-                item.windowLeft, item.windowTop, item.windowWidth, item.windowHeight
-            )
-            val added = runCatching { windowManager.addView(view, params) }.isSuccess
-            if (added) {
-                blockWindows.add(
-                    BlockWindow(
-                        view, params,
-                        MotionRect(
-                            item.windowLeft, item.windowTop,
-                            item.windowLeft + item.windowWidth,
-                            item.windowTop + item.windowHeight
-                        )
-                    )
-                )
-            }
+            addBlockWindow(item)
         }
     }
 
@@ -4940,6 +5286,7 @@ class CaptureService : Service() {
         try {
             windowManager.addView(scroll, params)
             resultView = scroll
+            CaptureExclusion.applyWhenReady(scroll)
             scroll.post {
                 if (resultView !== scroll) return@post
                 val screen = physicalDisplaySize()
@@ -5018,6 +5365,7 @@ class CaptureService : Service() {
         lastBlocks = emptyList()
         hideStatus()
         removeMenu()
+        releaseExclusionProbeView()
         listOf(floatButton, regionView, resultView, statusView).forEach { view ->
             removeOverlayImmediate(view)
         }

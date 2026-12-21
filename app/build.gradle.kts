@@ -14,8 +14,8 @@ defaultConfig {
 applicationId = "com.dsa.test02"
 minSdk = 26
 targetSdk = 34
-versionCode = 139
-versionName = "1.39"
+versionCode = 140
+versionName = "1.40"
 }
 signingConfigs {
 if (hasKeystore) {
@@ -64,5 +64,7 @@ implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 implementation("com.google.mlkit:text-recognition-korean:16.0.1")
 implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
 implementation("com.google.mlkit:translate:17.0.3")
+// v1.40: 오버레이 창을 화면 캡처에서 제외(SKIP_SCREENSHOT)하기 위한 숨은 API 우회 (Apache-2.0)
+implementation("org.lsposed.hiddenapibypass:hiddenapibypass:5.1")
     testImplementation("junit:junit:4.13.2")
 }
