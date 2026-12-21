@@ -224,8 +224,8 @@ class EdgeTranslationTest {
 
     @Test
     fun autoFallsBackFromEdgeToMyMemory() {
-        assertEquals(listOf(TranslationEngines.EDGE, TranslationEngines.MYMEMORY), TranslationEngines.onlineChain(TranslationEngines.AUTO))
-        assertEquals(listOf(TranslationEngines.EDGE, TranslationEngines.MYMEMORY), TranslationEngines.onlineChain(TranslationEngines.EDGE))
+        assertEquals(listOf(TranslationEngines.EDGE, TranslationEngines.GOOGLE, TranslationEngines.MYMEMORY), TranslationEngines.onlineChain(TranslationEngines.AUTO))
+        assertEquals(listOf(TranslationEngines.EDGE, TranslationEngines.GOOGLE, TranslationEngines.MYMEMORY), TranslationEngines.onlineChain(TranslationEngines.EDGE))
         assertEquals(
             listOf(TranslationEngines.AI, TranslationEngines.EDGE, TranslationEngines.MYMEMORY),
             TranslationEngines.onlineChain(TranslationEngines.AI)
@@ -243,7 +243,7 @@ class EdgeTranslationTest {
         assertTrue(TranslationEngines.displayName(TranslationEngines.EDGE).contains("무료"))
         assertEquals(TranslationEngines.AUTO, TranslationEngines.normalize("edge?"))
         assertEquals(TranslationEngines.EDGE, TranslationEngines.normalize(" EDGE "))
-        assertTrue(TranslationEngines.usesLocalFirst(TranslationEngines.AUTO))
+        assertFalse(TranslationEngines.usesLocalFirst(TranslationEngines.AUTO))
         assertFalse(TranslationEngines.usesLocalFirst(TranslationEngines.EDGE))
     }
 

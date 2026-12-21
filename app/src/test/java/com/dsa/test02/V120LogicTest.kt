@@ -46,7 +46,7 @@ class V120LogicTest {
 
     @Test
     fun engineSpecificLanguageCodes() {
-        assertEquals("zh|ko", LanguageCatalog.myMemoryPair("zh", "ko"))
+        assertEquals("zh-CN|ko", LanguageCatalog.myMemoryPair("zh", "ko"))
         assertEquals("ja|en", LanguageCatalog.myMemoryPair("ja", "en"))
         assertEquals("zh-CN", LanguageCatalog.googleCode("zh"))
         assertEquals("ko", LanguageCatalog.googleCode("ko"))

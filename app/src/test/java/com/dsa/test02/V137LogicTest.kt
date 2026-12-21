@@ -779,7 +779,8 @@ class V137LogicTest {
         assertEquals("Price $9.99", TextProtectionPolicy.restore("Price [ #1 ]", prepared).text)
         assertEquals("Price $9.99", TextProtectionPolicy.restore("Price [#1]", prepared).text)
         assertEquals("Price $9.99", TextProtectionPolicy.restore("Price [[1]]", prepared).text)
-        assertEquals("Price $9.99", TextProtectionPolicy.restore("Price [1]", prepared).text)
+        // 일반 인용 표기 [1]은 오치환하지 않고 누락 토큰만 끝에 보존합니다.
+        assertEquals("Price [1] $9.99", TextProtectionPolicy.restore("Price [1]", prepared).text)
     }
 
     @Test
@@ -989,7 +990,7 @@ class V137LogicTest {
         assertTrue(translator.contains("TranslationClient.requestMasked("))
         val client = mainFile("java/com/dsa/test02/TranslationClient.kt") ?: return
         for (token in listOf(
-            "TextProtectionPolicy.prepare(text, glossary)",
+            "TextProtectionPolicy.prepare(text, glossary, protectBareNumbers)",
             "TextProtectionPolicy.restore(translated, prepared).text",
             "TextProtectionPolicy.hasTranslatableContent(prepared)",
             "prepareForTranslation(",

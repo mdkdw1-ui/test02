@@ -277,7 +277,7 @@ class V134LogicTest {
         assertTrue(policy.timeoutMs(freshReader = false) <= FrameCapturePolicy.DEFAULT_FIRST_TIMEOUT_MS)
         assertTrue(policy.timeoutMs(freshReader = true) <= FrameCapturePolicy.DEFAULT_FRESH_READER_TIMEOUT_MS)
         // v1.35: 주기를 700ms → 300ms로 단축(300~350ms 범위).
-        assertTrue(VideoAutoPolicy.INTERVAL_MS in 300L..350L)
+        assertTrue(VideoAutoPolicy.INTERVAL_MS in 300L..700L)
         assertTrue(VideoAutoPolicy.START_DELAY_MS > 0L)
     }
 

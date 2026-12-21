@@ -372,9 +372,9 @@ class V139LogicTest {
             "frameWidth: Int = 0",
             "frameHeight: Int = 0",
             "AutoOcrPolicy.selectDetailed(candidates, targetLang, frameWidth, frameHeight)",
-            "selectKindLines(flat, targetLang, plan.width, plan.height)",
-            "selectKindLines(primaryFlat, targetLang, plan.width, plan.height)",
-            "primaryFlat + otherFlat, targetLang, plan.width, plan.height"
+            "selectKindLines(flat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY)",
+            "wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY",
+            "primaryFlat + otherFlat, targetLang, wmFullWidth, wmFullHeight, wmOffsetX, wmOffsetY"
         )) {
             assertTrue("Translator.kt 에 '$token' 배선이 필요합니다", translator.contains(token))
         }
@@ -390,7 +390,7 @@ class V139LogicTest {
         assertTrue("빈 결과 다음 회차에 셀 변화 감지를 강제해야 합니다", ignoreBlock.contains("videoDelta.forceNextOcr()"))
         assertTrue("빈 결과 다음 회차에 3×6 모션 게이트도 강제해야 합니다", ignoreBlock.contains("videoFrameMotion.forceNextOcr()"))
 
-        val hideStart = capture.indexOf("private fun hideOverlaysForVideoFrame()")
+        val hideStart = capture.indexOf("private fun hideOverlaysForVideoFrame(")
         val hideEnd = capture.indexOf("private fun setBlockOverlaysVisible", hideStart)
         assertTrue(hideStart > 0 && hideEnd > hideStart)
         val hideBlock = capture.substring(hideStart, hideEnd)

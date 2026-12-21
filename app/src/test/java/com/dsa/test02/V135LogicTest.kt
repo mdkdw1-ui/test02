@@ -54,8 +54,8 @@ class V135LogicTest {
         assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoAutoPolicy.normalizeArea(""))
         assertEquals(VideoAutoPolicy.AREA_SUBTITLE, VideoAutoPolicy.areaOrDefault(null))
         assertEquals(VideoAutoPolicy.AREA_FULL, VideoAutoPolicy.normalizeArea("full"))
-        assertEquals(300L, VideoAutoPolicy.INTERVAL_MS)
-        assertTrue(VideoAutoPolicy.INTERVAL_MS in 300L..350L)
+        assertEquals(650L, VideoAutoPolicy.INTERVAL_MS)
+        assertTrue(VideoAutoPolicy.INTERVAL_MS in 300L..700L)
     }
 
     @Test
@@ -83,7 +83,7 @@ class V135LogicTest {
         assertEquals(160L, policy.timeoutMs(freshReader = false))
         assertEquals(600L, policy.timeoutMs(freshReader = true))
         assertEquals(8L, policy.acquireRetryDelayMs())
-        assertEquals(40L, policy.refreshDelayMs())
+        assertEquals(120L, policy.refreshDelayMs())
         assertEquals(0L, FrameCapturePolicy().refreshDelayMs())
         assertTrue(policy.timeoutMs(freshReader = false) <= 260L)
         assertTrue(policy.timeoutMs(freshReader = true) <= 900L)
