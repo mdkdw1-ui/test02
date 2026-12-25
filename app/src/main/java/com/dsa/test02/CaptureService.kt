@@ -241,6 +241,10 @@ class CaptureService : Service() {
     @Volatile
     private var videoPendingEmptyCheck = false
 
+    /** v1.43: 화면이 바뀌지 않은 연속 회차(동영상 절전 백오프 판단용). */
+    @Volatile
+    private var videoIdleRounds = 0
+
     /**
      * v1.40: 우리 오버레이 창들을 화면 캡처에서 제외(SKIP_SCREENSHOT)할 수 있는지 확인한 결과.
      * null = 아직 탐침 전, true = 캡처 제외가 실제로 동작(숨기지 않고 캡처), false = 숨김 폴백.
@@ -260,9 +264,15 @@ class CaptureService : Service() {
             if (!videoAuto) return
             videoTick()
             if (videoAuto) {
-                val delay = CaptureExclusionPolicy.tickDelayMs(
+                val baseDelay = CaptureExclusionPolicy.tickDelayMs(
                     excludedMode = videoExclusionAvailable == true,
                     blocksVisible = lastVideoBlocks.isNotEmpty(),
+                    pendingEmptyCheck = videoPendingEmptyCheck
+                )
+                // v1.43: 정지 화면이 오래 이어지면 확인 주기를 늦춰 배터리를 아낍니다(변화가 오면 즉시 원래 주기).
+                val delay = VideoIdleBackoffPolicy.delayFor(
+                    baseDelay,
+                    videoIdleRounds,
                     pendingEmptyCheck = videoPendingEmptyCheck
                 )
                 mainHandler.postDelayed(this, delay)
@@ -505,6 +515,7 @@ class CaptureService : Service() {
         videoSticky.reset()
         videoDelta.reset()
         videoFrameMotion.reset()
+        videoIdleRounds = 0
         videoGate.cancel()
         lastVideoBlocks = emptyList()
         saveVideoPref(true)
@@ -545,6 +556,7 @@ class CaptureService : Service() {
         videoSticky.reset()
         videoDelta.reset()
         videoFrameMotion.reset()
+        videoIdleRounds = 0
         lastVideoBlocks = emptyList()
         // 끄면 번역 상자·상태를 즉시 정리합니다.
         clearBlocks()
@@ -704,6 +716,7 @@ class CaptureService : Service() {
         when (CaptureExclusionPolicy.grabAction(image != null, mismatch, retriesLeft)) {
             CaptureExclusionPolicy.GrabAction.SKIP -> {
                 // 큐가 비었음 = 직전에 꺼낸 뒤로 화면이 그대로. 오버레이는 그대로 두고 다음 주기에 다시 봅니다.
+                videoIdleRounds++
                 releaseScreenRefresh()
                 videoOcrBusy = false
             }
@@ -1027,6 +1040,7 @@ class CaptureService : Service() {
         if (!FrameMotionTracker.needsOcr(motion)) {
             runCatching { image.close() }
             if (overlaysHidden) mainHandler.post { restoreVideoOverlays() }
+            videoIdleRounds++
             videoOcrBusy = false
             return
         }
@@ -1055,9 +1069,12 @@ class CaptureService : Service() {
             // 자막 영역이 그대로 → 비트맵·OCR 생략. 이미 떠 있는 번역 상자는 그대로 둡니다.
             runCatching { image.close() }
             if (overlaysHidden) mainHandler.post { restoreVideoOverlays() }
+            videoIdleRounds++
             videoOcrBusy = false
             return
         }
+        // v1.43: 화면이 바뀌었으니 절전 백오프를 즉시 풀고 원래 주기로 돌아갑니다.
+        videoIdleRounds = 0
 
         // 2) 바뀐 프레임만 자막 영역 높이만큼 비트맵을 만듭니다(전체 화면 복사 생략).
         var bitmap = if (customCrop) {
@@ -1661,6 +1678,16 @@ class CaptureService : Service() {
         card.addView(menuRow(MenuIconKind.TEXT, "원문 위치에 표시") {
             removeMenu(); blockMode = true; capture(null, force = true)
         })
+        // v1.43: 메뉴에서 바로 번역 상자 투명도 조절(100% → 80% → 60%)
+        val quickAppearance = AppearanceStore.load(videoPrefs())
+        card.addView(menuRow(
+            MenuIconKind.OPACITY,
+            "상자 투명도",
+            tint = FloatingUiSpec.COL_SKY,
+            trailing = OverlayQuickOpacity.label(quickAppearance.bgOpacity)
+        ) {
+            removeMenu(); cycleOverlayOpacity()
+        })
         card.addView(menuRow(MenuIconKind.CLEAR, "번역 상자 지우기") {
             removeMenu(); cancelActiveCaptureAndClear()
         })
@@ -1790,6 +1817,11 @@ class CaptureService : Service() {
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                // v1.43: 히어로 카드와 같은 브랜드 타일을 메뉴 머리글에도 놓아 두 화면이 이어져 보입니다.
+                addView(BrandTileView(context), LinearLayout.LayoutParams(
+                    dpInt(MenuStyle.HEADER_TILE_DP.toFloat()),
+                    dpInt(MenuStyle.HEADER_TILE_DP.toFloat())
+                ).apply { marginEnd = dpInt(8f) })
                 addView(TextView(context).apply {
                     text = AppBrand.NAME
                     setTextColor(FloatingUiSpec.COL_TEXT)
@@ -1808,6 +1840,18 @@ class CaptureService : Service() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
+            // v1.43: Edge 무료가 연속 실패로 쉬는 중이면 지금 상태와 자동 재시도 시각을 알립니다.
+            EdgeHealth.cooldownLabel()?.let { edgeLine ->
+                addView(TextView(context).apply {
+                    text = edgeLine
+                    setTextColor(0xFFFFD66B.toInt())
+                    textSize = MenuStyle.CHIP_SP
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(0, dpInt(4f), 0, 0)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
             // v1.34: 동영상 자동 번역 중 표시 — '영상 자동 중 · 영/중/일 감지'
             // v1.36: 지정 영역 자동이면 '지정 영역 자동 중 · 0.3초마다'
             val videoLine = if (videoAuto && videoArea == VideoAutoPolicy.AREA_CUSTOM) {
@@ -2014,9 +2058,25 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 dpInt(FloatingUiSpec.MENU_ROW_HEIGHT_DP.toFloat())
             )
-            addView(icon, LinearLayout.LayoutParams(dpInt(20f), dpInt(20f)).apply {
-                marginEnd = dpInt(10f)
-            })
+            // v1.43: 아이콘 뒤에 작은 유리 타일을 깔아 줄마다 같은 리듬으로 정돈합니다.
+            addView(FrameLayout(context).apply {
+                background = roundedBackground(
+                    when {
+                        accent != null -> 0x1AFF6B6B
+                        dimmed -> 0x0AFFFFFF
+                        else -> 0x1AFFFFFF
+                    },
+                    dp(9f)
+                )
+                addView(icon, FrameLayout.LayoutParams(
+                    dpInt(MenuStyle.ROW_ICON_SIZE_DP.toFloat()),
+                    dpInt(MenuStyle.ROW_ICON_SIZE_DP.toFloat()),
+                    Gravity.CENTER
+                ))
+            }, LinearLayout.LayoutParams(
+                dpInt(MenuStyle.ROW_ICON_TILE_DP.toFloat()),
+                dpInt(MenuStyle.ROW_ICON_TILE_DP.toFloat())
+            ).apply { marginEnd = dpInt(10f) })
             addView(TextView(context).apply {
                 text = label
                 setTextColor(shown)
@@ -2063,6 +2123,23 @@ class CaptureService : Service() {
         floatButton?.menuOpen = false
     }
 
+    /**
+     * v1.43: 메뉴의 '상자 투명도' 한 줄 — 100% → 80% → 60% 순서로 다크 카드 배경 불투명도를 돌립니다.
+     * 저장값은 설정 화면의 '배경 불투명도'와 같은 키(AppearanceStore)라 양쪽이 항상 같습니다.
+     */
+    private fun cycleOverlayOpacity() {
+        val current = AppearanceStore.load(videoPrefs())
+        val next = OverlayQuickOpacity.next(current.bgOpacity)
+        val updated = current.copy(bgOpacity = next).normalized()
+        AppearanceStore.save(videoPrefs(), updated)
+        appearance = updated
+        val styleMode = OverlayStyleModes.normalize(ProjectionHolder.config.overlayStyle)
+        if (lastBlocks.isNotEmpty() && !capturing && !videoFrameHidden) {
+            showBlocks(lastBlocks)
+        }
+        showStatus(OverlayQuickOpacity.appliedMessage(next, styleMode), autoHideMs = 2_000)
+    }
+
     private fun toast(message: String) {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
     }
@@ -2074,6 +2151,8 @@ class CaptureService : Service() {
         statusView = null
         val shadowPad = dpInt(10f)
         val screenWidth = physicalDisplaySize().x
+        // v1.43: 문구의 의미(진행 중·완료·주의·실패)에 따라 상태 점과 테두리 색을 바꿉니다.
+        val feedbackKind = StatusFeedback.kindOf(text)
         // v1.33: 다크 글래스 그라데이션 + 상태 점이 들어간 필 배지(작은 그림자 포함)
         val pill = TextView(this).apply {
             this.text = text
@@ -2089,11 +2168,11 @@ class CaptureService : Service() {
             background = panelBackground(
                 dp(FloatingUiSpec.STATUS_CORNER_DP.toFloat()),
                 FloatingUiSpec.COL_PANEL_TOP, FloatingUiSpec.COL_PANEL_BOTTOM,
-                0x4DFFFFFF, dp(1f)
+                StatusFeedback.borderColor(feedbackKind), dp(1f)
             )
             elevation = dp(10f)
             setCompoundDrawables(
-                statusDotDrawable(FloatingUiSpec.COL_SKY, dpInt(9f), 0x66FFFFFF, dp(1f)),
+                statusDotDrawable(StatusFeedback.dotColor(feedbackKind), dpInt(9f), 0x66FFFFFF, dp(1f)),
                 null, null, null
             )
             compoundDrawablePadding = dpInt(8f)

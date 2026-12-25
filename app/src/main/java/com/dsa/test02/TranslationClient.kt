@@ -36,6 +36,8 @@ object TranslationClient {
     private const val GOOGLE_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
 
     private val cache = TranslateCache(256)
+    /** v1.43: OCR 흔들림(1~2글자·문장부호 차이)으로 살짝 달라진 같은 줄의 번역을 재사용하는 메모. */
+    private val memo = FuzzyTranslationMemo()
     private val pool = Executors.newFixedThreadPool(MAX_PARALLEL) { runnable ->
         Thread(runnable, "translation-worker").apply { isDaemon = true }
     }
@@ -54,8 +56,21 @@ object TranslationClient {
         // v1.41: 'auto'는 짧은 라틴 라벨 오판 방지 가드를 거쳐 원문 언어를 정합니다.
         val source = AutoLanguageGuard.resolve(config.sourceLang, trimmed)
         if (source == config.targetLang) return trimmed
-        return cache.get(key(trimmed, config, source))
+        val cacheKey = key(trimmed, config, source)
+        cache.get(cacheKey)?.let { return it }
+        // v1.43: 같은 줄이 OCR 흔들림으로 1~2글자 다르게 읽혔으면 최근 번역을 재사용합니다.
+        // 네트워크를 다시 타지 않아 번역문이 흔들리지 않고 속도·배터리도 아낍니다.
+        val reused = memo.find(memoScope(config, source), trimmed, System.currentTimeMillis())
+        if (reused != null) {
+            cache.put(cacheKey, reused)
+            return reused
+        }
+        return null
     }
+
+    /** v1.43: 퍼지 메모의 범위 — 목적지 언어·엔진 묶음이 다르면 절대 섞이지 않게 합니다. */
+    private fun memoScope(config: TranslationConfig, source: String): String =
+        config.cacheKey() + "|" + source
 
     /** 캐시에 있으면 바로, 없으면 동기로 한 건 번역합니다. 실패하면 null. */
     fun translate(text: String, config: TranslationConfig): String? {
@@ -74,6 +89,7 @@ object TranslationClient {
             restoreForTranslation(raw, prepared).trim().takeIf { it.isNotEmpty() }
         } ?: return null
         cache.put(key(trimmed, config, source), translated)
+        memo.record(memoScope(config, source), trimmed, translated, System.currentTimeMillis())
         return translated
     }
 
@@ -141,7 +157,11 @@ object TranslationClient {
 
     fun clearCache() {
         cache.clear()
+        memo.clear()
     }
+
+    /** v1.43: 퍼지 재사용 메모에 있는 항목 수(진단·테스트용). */
+    fun memoSize(): Int = memo.size()
 
     // ------------------------------------------------------------ 캐시 저장/복원 (v1.26)
 
@@ -223,7 +243,10 @@ object TranslationClient {
                     // 보호 토큰뿐이면 번역 요청 없이 바로 원복합니다(용어집은 적용됨).
                     val final = restoreForTranslation(prepared.masked, prepared)
                         .trim().takeIf { it.isNotEmpty() }
-                    if (final != null) cache.put(key(text, config, source), final)
+                    if (final != null) {
+                        cache.put(key(text, config, source), final)
+                        memo.record(memoScope(config, source), text, final, System.currentTimeMillis())
+                    }
                     deliver(text, final)
                     continue
                 }
@@ -245,7 +268,13 @@ object TranslationClient {
                         val final = if (raw == null) null
                         else restoreForTranslation(raw, item.prepared)
                             .trim().takeIf { it.isNotEmpty() }
-                        if (final != null) cache.put(key(item.original, config, item.source), final)
+                        if (final != null) {
+                            cache.put(key(item.original, config, item.source), final)
+                            memo.record(
+                                memoScope(config, item.source), item.original, final,
+                                System.currentTimeMillis()
+                            )
+                        }
                         deliver(item.original, final)
                     }
                 }

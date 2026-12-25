@@ -182,6 +182,40 @@ object OverlayAppearancePolicy {
     }
 }
 
+/**
+ * v1.43: 플로팅 메뉴의 '상자 투명도' 한 줄로 다크 카드 배경 불투명도를 빠르게 돌리는 규칙.
+ *
+ * 설정 화면을 열지 않고도 번역 상자 뒤의 내용이 살짝 보이는지를
+ * 100% → 80% → 60% → 100% 순서로 한 번 누를 때마다 낮춥니다.
+ * 원문을 지우는 '화면 맞춤' 모드는 원문 비침 방지를 위해 항상 100% 불투명이므로,
+ * 그 모드에서는 저장값만 바꿔 두고 왜 지금 안 보이는지 안내합니다.
+ */
+object OverlayQuickOpacity {
+    /** 한 번 누를 때 돌아가는 불투명도 단계(%). */
+    val steps: List<Int> = listOf(100, 80, 60)
+
+    /** 지금 값의 다음 단계. 목록에 없는 값(90·70 등)은 그보다 낮은 가장 가까운 단계로 갑니다. */
+    fun next(current: Int): Int {
+        val clamped = OverlayAppearancePolicy.clampOpacity(current)
+        val index = steps.indexOf(clamped)
+        if (index < 0) return steps.firstOrNull { it < clamped } ?: steps.first()
+        return steps[(index + 1) % steps.size]
+    }
+
+    /** 메뉴 줄 오른쪽에 붙는 짧은 표시(`80%`). */
+    fun label(percent: Int): String = "${OverlayAppearancePolicy.clampOpacity(percent)}%"
+
+    /** 바꿨을 때 잠깐 띄우는 안내 문구. */
+    fun appliedMessage(percent: Int, styleMode: String): String {
+        val p = OverlayAppearancePolicy.clampOpacity(percent)
+        return if (OverlayStyleModes.isAdaptive(styleMode)) {
+            "화면 맞춤 상자는 항상 100% 불투명 · 다크 카드로 바꾸면 투명도 ${p}%가 보여요"
+        } else {
+            "번역 상자 투명도 ${p}% · 다시 누르면 다음 단계"
+        }
+    }
+}
+
 /** SharedPreferences 저장소(키 이름만 모아 둔 순수 상수 + 읽기/쓰기). */
 object AppearanceStore {
     const val KEY_THEME = "overlay_theme"

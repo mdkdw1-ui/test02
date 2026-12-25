@@ -1,6 +1,7 @@
 package com.dsa.test02
 
 import android.content.SharedPreferences
+import kotlin.math.roundToInt
 
 /**
  * v1.26: 설정 화면 상단의 **상태 배너** 규칙.
@@ -125,6 +126,17 @@ object SettingsStatus {
     /** 배너 셋째 줄: 캐시에 쌓인 문장 수(재번역이 즉시 되는지 체감용). */
     fun cacheLabel(entries: Int): String =
         if (entries <= 0) "번역 캐시 비어 있음" else "번역 캐시 ${entries}문장"
+
+    /**
+     * v1.43: 히어로 카드 캐시 줄 — 문장 수와 재사용(캐시 적중) 비율을 함께 보여 줍니다.
+     * 재사용 기록이 아직 없으면 기존 [cacheLabel] 그대로입니다.
+     */
+    fun cacheLine(entries: Int, hitRate: Float): String {
+        if (entries <= 0) return cacheLabel(0)
+        val percent = (hitRate.coerceIn(0f, 1f) * 100f).roundToInt()
+        if (percent <= 0) return cacheLabel(entries)
+        return "${cacheLabel(entries)} · 재사용 ${percent}%"
+    }
 }
 
 /**
@@ -154,6 +166,41 @@ object OverlayStyleSetting {
 
     fun indexOf(mode: String): Int =
         options.indexOf(OverlayStyleModes.normalize(mode)).coerceAtLeast(0)
+}
+
+/**
+ * v1.43: 설정 화면이 길어져(카드 11개) 원하는 항목까지 스크롤이 멉니다.
+ * 히어로 카드 아래에 붙는 '빠른 이동' 알약 칩 줄의 치수와 스크롤 위치 규칙입니다.
+ */
+object SettingsQuickJump {
+    const val CHIP_HEIGHT_DP = 34
+    const val CHIP_RADIUS_DP = 17
+    const val CHIP_GAP_DP = 6
+    const val CHIP_TEXT_SP = 11.5f
+    const val CHIP_PAD_X_DP = 12
+
+    /** 칩을 누르면 카드 제목이 화면 맨 위에 바싹 붙지 않게 살짝 띄웁니다. */
+    const val SCROLL_TOP_INSET_DP = 10
+
+    /** 칩을 누를 때 스크롤할 y(px). 0 밑으로 내려가지 않습니다. */
+    fun scrollYFor(cardTopPx: Int, insetPx: Int): Int =
+        (cardTopPx - insetPx.coerceAtLeast(0)).coerceAtLeast(0)
+
+    /** 카드 제목에서 '빠른 이동' 칩에 쓸 짧은 이름을 고릅니다. */
+    fun jumpLabel(title: String): String = when {
+        title.contains("접근성") -> "접근성"
+        title.contains("번역 상자 모양") -> "상자 모양"
+        title.contains("동영상") -> "동영상"
+        title.contains("외형") -> "외형"
+        title.contains("OCR") -> "OCR"
+        title.contains("용어집") -> "용어집"
+        title.contains("번역 엔진") -> "엔진"
+        title.startsWith("AI") -> "AI"
+        title.contains("고급") -> "고급"
+        title.contains("도구") -> "도구"
+        title.contains("언어") -> "언어"
+        else -> title.take(6).trim()
+    }
 }
 
 /**

@@ -26,8 +26,8 @@ import android.view.View
  */
 object AppBrand {
     const val NAME = "My 화면번역"
-    const val VERSION_NAME = "1.42"
-    const val VERSION_CODE = 142
+    const val VERSION_NAME = "1.43"
+    const val VERSION_CODE = 143
     const val NOTIFICATION_TITLE = NAME
     const val NOTIFICATION_TEXT = "플로팅 버튼을 눌러 화면을 번역하세요"
     const val NOTIFICATION_CHANNEL = "화면 번역 실행 중"
@@ -282,6 +282,13 @@ object MenuStyle {
     /** 메뉴 줄 높이 하한(dp) — 손가락으로 누르기 편한 크기. */
     const val MIN_ROW_HEIGHT_DP = 40
 
+    /** v1.43: 메뉴 줄 아이콘 뒤에 까는 작은 유리 타일 한 변(dp)과 아이콘 크기(dp). */
+    const val ROW_ICON_TILE_DP = 30
+    const val ROW_ICON_SIZE_DP = 18
+
+    /** v1.43: 메뉴 머리글 앞 브랜드 타일 한 변(dp). */
+    const val HEADER_TILE_DP = 28
+
     /** 구분선 색(아주 옅은 흰색). */
     const val DIVIDER: Int = 0x1AFFFFFF
 
@@ -351,6 +358,9 @@ object HeroStyle {
     val PANEL_BG: Int = 0x33101422
     val PANEL_STROKE: Int = 0x26FFFFFF
     const val CORNER_DP = 24
+
+    /** v1.43: 히어로 제목 앞 브랜드 타일 한 변(dp). */
+    const val BRAND_TILE_DP = 36
 
     /** 흰 글자와 이 색의 명암비(1~21). */
     fun whiteContrast(color: Int): Double =
@@ -450,6 +460,19 @@ internal fun Context.panelBackground(
     if (strokePx > 0f) setStroke(strokePx.toInt().coerceAtLeast(1), strokeColor)
 }
 
+/** v1.43: 작은 원형 그라데이션 점(빠른 이동 칩·강조 표시용). TextView 의 compoundDrawable 로 씁니다. */
+internal fun Context.gradientDotDrawable(
+    startColor: Int = FloatingUiSpec.COL_INDIGO,
+    endColor: Int = FloatingUiSpec.COL_SKY,
+    sizePx: Int = dpInt(8f)
+): GradientDrawable = GradientDrawable(
+    GradientDrawable.Orientation.TL_BR, intArrayOf(startColor, endColor)
+).apply {
+    shape = GradientDrawable.OVAL
+    setSize(sizePx, sizePx)
+    setBounds(0, 0, sizePx, sizePx)
+}
+
 /** v1.33: 작은 상태 점(원형, 필요하면 얇은 링). TextView 의 compoundDrawable 로도 씁니다. */
 internal fun Context.statusDotDrawable(
     color: Int,
@@ -547,6 +570,77 @@ class HeroBackgroundDrawable(
 
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
+// ------------------------------------------------------------ bubble view
+
+/**
+ * v1.43: 앱 브랜드 타일.
+ *
+ * 인디고→스카이 그라데이션 둥근 사각형 위에 플로팅 버블·런처 아이콘과 같은
+ * 흰 카드 + `文|가` 모티프를 그립니다. 메인 화면 히어로 카드와 플로팅 메뉴 머리글에 써서
+ * 두 화면이 같은 브랜드로 이어져 보이게 합니다.
+ */
+class BrandTileView(context: Context) : View(context) {
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0x40FFFFFF
+    }
+    private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.DEFAULT_BOLD, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x335B4BFF }
+    private val rect = RectF()
+    private val cardRect = RectF()
+
+    init {
+        contentDescription = AppBrand.NAME
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val side = minOf(w, h)
+        val left = (w - side) / 2f
+        val top = (h - side) / 2f
+        val radius = side * 0.30f
+        rect.set(left, top, left + side, top + side)
+        bgPaint.shader = LinearGradient(
+            rect.left, rect.top, rect.right, rect.bottom,
+            FloatingUiSpec.COL_INDIGO, FloatingUiSpec.COL_SKY, Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radius, radius, bgPaint)
+        bgPaint.shader = null
+
+        rimPaint.strokeWidth = (side * 0.035f).coerceAtLeast(1f)
+        val inset = rimPaint.strokeWidth / 2f
+        canvas.drawRoundRect(
+            RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset),
+            (radius - inset).coerceAtLeast(0f), (radius - inset).coerceAtLeast(0f), rimPaint
+        )
+
+        val cardW = side * 0.62f
+        val cardH = side * 0.44f
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        cardRect.set(cx - cardW / 2f, cy - cardH / 2f, cx + cardW / 2f, cy + cardH / 2f)
+        canvas.drawRoundRect(cardRect, cardH * 0.34f, cardH * 0.34f, cardPaint)
+
+        val glyphSize = cardH * 0.64f
+        glyphPaint.textSize = glyphSize
+        glyphPaint.color = FloatingUiSpec.COL_INDIGO
+        canvas.drawText("文", cx - cardW * 0.22f, cy + glyphSize * 0.36f, glyphPaint)
+        glyphPaint.color = FloatingUiSpec.COL_SKY
+        canvas.drawText("가", cx + cardW * 0.22f, cy + glyphSize * 0.36f, glyphPaint)
+
+        dividerPaint.strokeWidth = (side * 0.018f).coerceAtLeast(1f)
+        canvas.drawLine(cx, cy - cardH * 0.24f, cx, cy + cardH * 0.24f, dividerPaint)
+    }
 }
 
 // ------------------------------------------------------------ bubble view
@@ -790,7 +884,9 @@ class TranslateBubbleView(context: Context) : View(context) {
 enum class MenuIconKind {
     FULL, AREA, TEXT, VIDEO, CLEAR, RECALL, HISTORY, COPY, PIN, SETTINGS, POWER, CLOSE,
     // v1.36: 지정 영역 자동 번역 · 읽어주기(TTS) · 단어장/메모 · 버블 접기
-    CUSTOM_REGION, SPEAK, BOOK, COLLAPSE
+    CUSTOM_REGION, SPEAK, BOOK, COLLAPSE,
+    // v1.43: 번역 상자 투명도 빠른 조절
+    OPACITY
 }
 
 /** 메뉴 줄 앞에 놓는 작은 선 아이콘(이모지·기본 버튼 대신 직접 그립니다). */
@@ -1012,6 +1108,17 @@ class MenuIconView(context: Context) : View(context) {
                     lineTo(cx + s * 0.20f, cy + s * 0.18f)
                 }
                 canvas.drawPath(arrow, stroke)
+            }
+            MenuIconKind.OPACITY -> {
+                // v1.43: 반투명 — 원 테두리 안에서 왼쪽 절반만 채운 모양
+                val rr = s * 0.30f
+                canvas.drawCircle(cx, cy, rr, stroke)
+                val half = Path().apply {
+                    moveTo(cx, cy - rr)
+                    arcTo(RectF(cx - rr, cy - rr, cx + rr, cy + rr), -90f, -180f, false)
+                    close()
+                }
+                canvas.drawPath(half, fill)
             }
         }
     }

@@ -40,24 +40,44 @@ object MicrosoftEdgeTranslator {
         return results
     }
 
-    /** 실패하면 반으로 쪼개 다시 시도합니다(깊이 제한). */
+    /**
+     * 실패하면 반으로 쪼개 다시 시도합니다(깊이 제한).
+     *
+     * v1.43: 제일 바깥 호출(depth = 0)의 결과를 [EdgeHealth] 에 기록합니다.
+     * 연속 실패가 쌓이면 잠시(20초→최대 60초) Edge 요청을 건너뛰어 다음 무료 엔진으로
+     * 바로 넘어가게 하고, 쿨다운이 끝나면 시험 호출 한 번으로 회복을 확인합니다.
+     */
     private fun fetch(
         payload: List<String>,
         source: String,
         target: String,
         depth: Int
     ): List<String?>? {
+        // v1.43: Edge 가 쿨다운 중이면 요청을 보내지 않고 바로 다음 엔진으로 넘깁니다.
+        if (depth == 0 && !EdgeHealth.allowAttempt()) return null
         val parsed = post(payload, source, target)
-        if (parsed != null) return parsed
-        if (payload.size <= 1 || depth >= MAX_SPLIT_DEPTH) return null
+        if (parsed != null) {
+            if (depth == 0) EdgeHealth.onSuccess()
+            return parsed
+        }
+        if (payload.size <= 1 || depth >= MAX_SPLIT_DEPTH) {
+            if (depth == 0) EdgeHealth.onTransportFailure()
+            return null
+        }
         val out = ArrayList<String?>(payload.size)
+        var anyPart = false
         for (half in EdgeTranslation.splitInHalf(payload)) {
             val part = fetch(half, source, target, depth + 1)
             if (part == null) {
                 for (index in half.indices) out.add(null)
             } else {
+                anyPart = true
                 out.addAll(part)
             }
+        }
+        // 쪼갠 절반 중 하나라도 성공했으면 Edge 는 살아 있는 것이므로 실패로 세지 않습니다.
+        if (depth == 0) {
+            if (anyPart) EdgeHealth.onSuccess() else EdgeHealth.onTransportFailure()
         }
         return out
     }
@@ -91,14 +111,15 @@ object MicrosoftEdgeTranslator {
                 if (!EdgeTranslation.shouldRetry(status)) return null
                 retry = true
             } catch (e: Exception) {
-                // 연결 실패·시간 초과는 한 번 더 시도합니다.
-                retry = true
+                // v1.43: 오프라인(이름 풀이 실패)·연결 거부는 다시 보내도 같으므로 바로 실패합니다.
+                // 시간 초과·연결 끊김은 기존처럼 한 번 더 시도합니다.
+                retry = !NetworkFailurePolicy.isImmediateFailure(e)
             } finally {
                 runCatching { connection?.disconnect() }
             }
             if (!retry) return null
             if (attempt < MAX_ATTEMPTS) {
-                runCatching { Thread.sleep(200L * attempt) }
+                runCatching { Thread.sleep(NetworkFailurePolicy.retryDelayMs(attempt)) }
             }
         }
         return null

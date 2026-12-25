@@ -22,6 +22,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -78,6 +79,8 @@ class MainActivity : Activity() {
     private lateinit var accessibilityStatusView: TextView
 
     private val handler = Handler(Looper.getMainLooper())
+    // v1.43: 카드 제목 → 카드 뷰. 히어로 아래 '빠른 이동' 칩이 이 카드로 스크롤합니다.
+    private val cardJumpTargets = ArrayList<Pair<View, String>>()
 
     // 자동 권한 흐름 단계: 0=시작 전, 1=다른 앱 위에 표시 화면으로 보냄,
     // 2=화면 공유를 이미 요청함(허용/거부 후 다시 자동으로 묻지 않음)
@@ -109,6 +112,26 @@ class MainActivity : Activity() {
 
         // ------------------------------------------------------------ 히어로
         page.addView(buildHero(config))
+
+        // ------------------------------------------------------------ 빠른 이동 (v1.43)
+        // 카드가 11개로 길어져 원하는 항목까지 스크롤이 멉니다. 제목을 누르면 그 카드로 미끄러지듯 이동합니다.
+        val quickJumpBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()), dpInt(4f),
+                dpInt(SettingsLayoutSpec.SCREEN_PAD_DP.toFloat()), dpInt(4f)
+            )
+        }
+        page.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            addView(quickJumpBar)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dpInt(10f) }
+        })
 
         // ------------------------------------------------------------ 접근성 오버레이 (v1.30)
         val accessibilityCard = addCard(
@@ -691,11 +714,31 @@ class MainActivity : Activity() {
         }
         toolsCard.addView(resultView)
 
-        setContentView(ScrollView(this).apply {
+        val scrollView = ScrollView(this).apply {
             background = screenGradient()
             isFillViewport = true
             addView(page)
-        })
+        }
+        // v1.43: 빠른 이동 칩을 카드 순서대로 붙입니다(누르면 그 카드가 맨 위로 올라옵니다).
+        cardJumpTargets.forEachIndexed { index, (card, label) ->
+            quickJumpBar.addView(quickJumpChip(label) {
+                scrollView.post {
+                    scrollView.smoothScrollTo(
+                        0,
+                        SettingsQuickJump.scrollYFor(
+                            card.top,
+                            dpInt(SettingsQuickJump.SCROLL_TOP_INSET_DP.toFloat())
+                        )
+                    )
+                }
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dpInt(SettingsQuickJump.CHIP_HEIGHT_DP.toFloat())
+            ).apply {
+                if (index > 0) marginStart = dpInt(SettingsQuickJump.CHIP_GAP_DP.toFloat())
+            })
+        }
+        setContentView(scrollView)
         videoUiReady = true
         refreshStatus()
         // 앱 실행 시 권한을 확인하고, 없으면 바로 권한 화면을 엽니다.
@@ -719,6 +762,10 @@ class MainActivity : Activity() {
         hero.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            addView(BrandTileView(context), LinearLayout.LayoutParams(
+                dpInt(HeroStyle.BRAND_TILE_DP.toFloat()),
+                dpInt(HeroStyle.BRAND_TILE_DP.toFloat())
+            ).apply { marginEnd = dpInt(10f) })
             addView(TextView(context).apply {
                 text = AppBrand.NAME
                 textSize = SettingsLayoutSpec.HERO_TITLE_SP
@@ -902,8 +949,40 @@ class MainActivity : Activity() {
             })
         }
         page.addView(card)
+        // v1.43: 빠른 이동 칩이 이 카드로 스크롤할 수 있게 제목과 함께 기억합니다.
+        cardJumpTargets.add(card to SettingsQuickJump.jumpLabel(title))
         return card
     }
+
+    /** v1.43: 히어로 아래 '빠른 이동' 알약 칩 하나. 왼쪽 작은 그라데이션 점 + 짧은 이름. */
+    private fun quickJumpChip(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = SettingsQuickJump.CHIP_TEXT_SP
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(SettingsLayoutSpec.TITLE)
+            setPadding(
+                dpInt(SettingsQuickJump.CHIP_PAD_X_DP.toFloat()), 0,
+                dpInt(SettingsQuickJump.CHIP_PAD_X_DP.toFloat()), 0
+            )
+            background = rippleBackground(
+                SettingsLayoutSpec.FIELD_BG,
+                dp(SettingsQuickJump.CHIP_RADIUS_DP.toFloat()),
+                0x332E6BE6,
+                SettingsLayoutSpec.CARD_STROKE,
+                dp(1f)
+            )
+            elevation = dp(1f)
+            setCompoundDrawables(
+                gradientDotDrawable(FloatingUiSpec.COL_INDIGO, FloatingUiSpec.COL_SKY, dpInt(7f)),
+                null, null, null
+            )
+            compoundDrawablePadding = dpInt(5f)
+            isClickable = true
+            contentDescription = "$label 설정으로 이동"
+            setOnClickListener { onClick() }
+        }
 
     private fun fieldLabel(text: String): TextView = TextView(this).apply {
         this.text = text
@@ -1051,7 +1130,9 @@ class MainActivity : Activity() {
         heroDotView.background = statusDotDrawable(banner.accent, dpInt(11f), 0x80FFFFFF.toInt(), dp(1.5f))
         heroEngineView.text = banner.engineLabel
         heroLangView.text = banner.languageLabel
-        heroCacheView.text = SettingsStatus.cacheLabel(TranslationClient.cacheSize())
+        heroCacheView.text = SettingsStatus.cacheLine(
+            TranslationClient.cacheSize(), TranslationClient.cacheHitRate()
+        )
         heroDetailView.text = banner.detail
         heroActionView.text = banner.actionLabel
         if (::accessibilityStatusView.isInitialized) {
